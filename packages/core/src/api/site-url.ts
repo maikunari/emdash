@@ -1,35 +1,60 @@
 /**
- * Resolve the canonical site base URL for use in outbound links (emails, etc.).
- *
- * Precedence mirrors `getPublicOrigin`: the operator-configured origin
- * (`config.siteUrl`, then the `EMDASH_SITE_URL`/`SITE_URL` env vars) wins,
- * then the stored `emdash:site_url` option (written once during setup on the
- * real domain), and only before setup completes does the request URL fill in.
- * A configured or stored value always beats the request, so Host header
- * spoofing cannot redirect users to attacker-controlled domains.
+ * Site origin lookups that read the stored settings from the database, for
+ * callers off the request hot path (emails, background work). The precedence
+ * lives in `site-origin.ts`.
  */
 
 import type { Kysely } from "kysely";
 
 import { OptionsRepository } from "../database/repositories/options.js";
 import type { Database } from "../database/types.js";
-import { getConfiguredOrigin, type SiteUrlConfig } from "./public-url.js";
+import {
+	getConfiguredOrigin,
+	getSiteOrigin,
+	resolveSiteOrigin,
+	siteUrlSettingOrigin,
+	type SiteUrlConfig,
+} from "./site-origin.js";
 
+/** The stored `site:url` and setup origin. Skips the read when an origin is configured. */
+async function loadStoredSiteOrigins(
+	db: Kysely<Database>,
+	config: SiteUrlConfig | undefined,
+): Promise<{ siteUrlSetting?: unknown; setupUrl?: unknown }> {
+	if (getConfiguredOrigin(config)) return {};
+	const stored = await new OptionsRepository(db).getMany(["site:url", "emdash:site_url"]);
+	return { siteUrlSetting: stored.get("site:url"), setupUrl: stored.get("emdash:site_url") };
+}
+
+/** The known site origin including the origin recorded during setup, read from the database. */
+export async function loadSiteOrigin(
+	db: Kysely<Database>,
+	config?: SiteUrlConfig,
+): Promise<string | undefined> {
+	return resolveSiteOrigin({ config, ...(await loadStoredSiteOrigins(db, config)) });
+}
+
+/**
+ * The origin chosen for the site: the configured origin, then the **Site URL**.
+ * Never the origin recorded during setup, which may be an address the site
+ * has since moved away from.
+ */
+export async function getChosenSiteOrigin(
+	db: Kysely<Database>,
+	config?: SiteUrlConfig,
+): Promise<string | undefined> {
+	return (
+		getConfiguredOrigin(config) ??
+		siteUrlSettingOrigin(await new OptionsRepository(db).get("site:url"))
+	);
+}
+
+/** The admin base URL (`<origin>/_emdash`) for outbound links such as emails. */
 export async function getSiteBaseUrl(
 	db: Kysely<Database>,
 	request: Request,
 	config?: SiteUrlConfig,
 ): Promise<string> {
-	const configured = getConfiguredOrigin(config);
-	if (configured) {
-		return `${configured}/_emdash`;
-	}
-	const options = new OptionsRepository(db);
-	const storedUrl = await options.get<string>("emdash:site_url");
-	if (storedUrl) {
-		return `${storedUrl}/_emdash`;
-	}
-	// Fallback: derive from request (only reached before setup completes)
-	const url = new URL(request.url);
-	return `${url.protocol}//${url.host}/_emdash`;
+	const stored = await loadStoredSiteOrigins(db, config);
+	return `${getSiteOrigin(new URL(request.url), config, stored)}/_emdash`;
 }

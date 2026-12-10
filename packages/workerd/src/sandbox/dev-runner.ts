@@ -27,10 +27,16 @@ import type {
 	SandboxOptions,
 	SerializedRequest,
 } from "emdash";
-import { createSandboxRouteError, getI18nConfig, getSandboxRouteErrorEnvelope } from "emdash";
+import {
+	createSandboxRouteError,
+	getI18nConfig,
+	getSandboxRouteErrorEnvelope,
+	SandboxUnavailableError,
+} from "emdash";
 
 const DEFAULT_WALL_TIME_MS = 30_000;
 import type { PluginManifest } from "emdash";
+import { apiPath, pathSegments } from "emdash/internal/api-path";
 
 import { createBridgeHandler } from "./bridge-handler.js";
 import { generatePluginWrapper, parseRouteTransport, stringifyRouteTransport } from "./wrapper.js";
@@ -116,6 +122,13 @@ export class MiniflareDevRunner implements SandboxRunner {
 
 	isHealthy(): boolean {
 		return this.running;
+	}
+
+	/** Wait for Miniflare to finish starting, outside a hook lifecycle timeout. */
+	async ensureRunning(): Promise<void> {
+		if (this.mf) {
+			await this.mf.ready;
+		}
 	}
 
 	setEmailSend(callback: SandboxEmailSendCallback | null): void {
@@ -207,6 +220,7 @@ export class MiniflareDevRunner implements SandboxRunner {
 				settingsSchema: manifest.admin?.settingsSchema,
 				i18nConfig: getI18nConfig(),
 				siteInfo: this.siteInfo,
+				basePath: this.options.basePath,
 				db: this.options.db,
 				beforeContentWrite: this.options.beforeContentWrite,
 				contentCreateProvider: () => this.contentCreateCallback,
@@ -298,17 +312,24 @@ class MiniflareDevPlugin implements SandboxedPluginInstance {
 
 	async invokeHook(hookName: string, event: unknown): Promise<unknown> {
 		if (!this.runner.isHealthy()) {
-			throw new Error(`Dev sandbox unavailable for ${this.id}`);
+			throw new SandboxUnavailableError(this.id, "development sandbox is not running");
 		}
 		return this.withWallTimeLimit(`hook:${hookName}`, async (invocationId) => {
-			const res = await this.runner.dispatchToPlugin(this.id, `http://plugin/hook/${hookName}`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Authorization: `Bearer ${this.runner.invokeAuthToken}`,
-				},
-				body: JSON.stringify({ event, invocationId }),
-			});
+			const res = await this.runner
+				.dispatchToPlugin(this.id, String(apiPath`http://plugin/hook/${hookName}`), {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: `Bearer ${this.runner.invokeAuthToken}`,
+					},
+					body: JSON.stringify({ event, invocationId }),
+				})
+				.catch((error: unknown) => {
+					throw new SandboxUnavailableError(
+						this.id,
+						error instanceof Error ? error.message : "hook transport failed",
+					);
+				});
 			if (!res.ok) {
 				const text = await res.text();
 				throw new Error(`Plugin ${this.id} hook ${hookName} failed: ${text}`);
@@ -335,7 +356,7 @@ class MiniflareDevPlugin implements SandboxedPluginInstance {
 			async (invocationId) => {
 				const res = await this.runner.dispatchToPlugin(
 					this.id,
-					`http://plugin/route/${routeName}`,
+					String(apiPath`http://plugin/route/${pathSegments(routeName)}`),
 					{
 						method: "POST",
 						headers: {

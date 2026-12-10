@@ -17,8 +17,16 @@ import { useLingui } from "@lingui/react/macro";
 import { useQuery } from "@tanstack/react-query";
 import * as React from "react";
 
-import { apiFetch, fetchContent, fetchManifest, throwResponseError } from "../../lib/api";
+import {
+	apiPath,
+	ApiResponseError,
+	fetchContent,
+	fetchManifest,
+	throwResponseError,
+	withQuery,
+} from "../../lib/api";
 import type { ContentItem } from "../../lib/api";
+import { apiFetch } from "../../lib/api/client";
 import { useDebouncedValue } from "../../lib/hooks";
 import { contentUrl } from "../../lib/url.js";
 import { cn } from "../../lib/utils";
@@ -52,11 +60,30 @@ export function looksLikeUrl(value: string): boolean {
 	return SCHEME_OR_PATH.test(trimmed) || DOMAIN_LIKE.test(trimmed);
 }
 
+const EMAIL_LIKE = /^[^\s@/:]+@[^\s@/]+\.[^\s@/]{2,}$/;
+// A host needs a dot or to be localhost, so `tel:5551234` stays a phone link.
+const HOST_WITH_PORT = /^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+):\d+(?:[/?#]|$)/i;
+// `./`, `../`, or a slash before the first dot, as in `docs/guide.pdf`.
+const RELATIVE_PATH = /^(?:\.{1,2}\/|[^./]+\/)/;
+
+/**
+ * Gives a bare domain or host `https://` and a bare email address `mailto:`,
+ * so `example.com` doesn't become a link relative to the page it's on. A
+ * relative path such as `../about.html` stays as typed.
+ */
+export function normalizeLinkHref(value: string): string {
+	const trimmed = value.trim();
+	if (HOST_WITH_PORT.test(trimmed)) return `https://${trimmed}`;
+	if (SCHEME_OR_PATH.test(trimmed) || RELATIVE_PATH.test(trimmed)) return trimmed;
+	if (EMAIL_LIKE.test(trimmed)) return `mailto:${trimmed}`;
+	return DOMAIN_LIKE.test(trimmed) ? `https://${trimmed}` : trimmed;
+}
+
 async function searchByStatus(query: string, status?: string): Promise<LinkSearchResult[]> {
 	// Title-scoped: body-text matches surprise authors picking a link target.
 	const params = new URLSearchParams({ q: query, limit: String(RESULT_LIMIT), scope: "title" });
 	if (status) params.set("status", status);
-	const response = await apiFetch(`/_emdash/api/search?${params}`);
+	const response = await apiFetch(withQuery(apiPath`/_emdash/api/search`, params));
 	if (!response.ok) await throwResponseError(response, i18n._(msg`Search failed`));
 	const body = (await response.json()) as { data?: { items?: Omit<LinkSearchResult, "status">[] } };
 	return (body.data?.items ?? []).map((item) => ({
@@ -90,6 +117,8 @@ export interface LinkDestinationInputProps {
 	onPick: (href: string) => void;
 	/** Called when the user presses Escape. */
 	onEscape: () => void;
+	/** Whether the URL last applied was refused, until it changes. */
+	invalid?: boolean;
 	className?: string;
 }
 
@@ -99,6 +128,7 @@ export function LinkDestinationInput({
 	onSubmit,
 	onPick,
 	onEscape,
+	invalid = false,
 	className,
 }: LinkDestinationInputProps) {
 	const { t } = useLingui();
@@ -106,6 +136,7 @@ export function LinkDestinationInput({
 	const [activeIndex, setActiveIndex] = React.useState(-1);
 	const [isResolving, setIsResolving] = React.useState(false);
 	const listboxId = React.useId();
+	const errorId = React.useId();
 	const inputRef = React.useRef<HTMLInputElement>(null);
 
 	React.useEffect(() => {
@@ -120,11 +151,18 @@ export function LinkDestinationInput({
 		data: rawResults,
 		isFetching,
 		isError,
+		error: searchError,
 	} = useQuery({
 		queryKey: ["link-content-search", query],
 		queryFn: () => searchLinkTargets(query),
 		enabled: searchEnabled,
+		retry: (failureCount, error) =>
+			!(error instanceof ApiResponseError && error.code === "SEARCH_UNAVAILABLE") &&
+			failureCount < 1,
 	});
+
+	const searchUnavailable =
+		searchError instanceof ApiResponseError && searchError.code === "SEARCH_UNAVAILABLE";
 
 	// Entries in non-routable collections have no public URL to link to.
 	const results = React.useMemo(
@@ -176,12 +214,14 @@ export function LinkDestinationInput({
 					i18n: manifest?.i18n,
 					id: item.id,
 					date,
+					basePath: manifest?.basePath,
 				});
 			}
 			return contentUrl(item.collection, item.slug || item.id, urlPattern, {
 				locale: item.locale,
 				i18n: manifest?.i18n,
 				id: item.id,
+				basePath: manifest?.basePath,
 			});
 		},
 		[manifest],
@@ -231,6 +271,7 @@ export function LinkDestinationInput({
 		<div className={cn("flex min-w-72 flex-col gap-1", className)}>
 			<div className="relative">
 				<Input
+					dir="auto"
 					ref={inputRef}
 					type="text"
 					role="combobox"
@@ -240,12 +281,14 @@ export function LinkDestinationInput({
 						showList && activeIndex >= 0 ? `${listboxId}-${activeIndex}` : undefined
 					}
 					aria-autocomplete="list"
+					aria-invalid={invalid || undefined}
+					aria-describedby={invalid ? errorId : undefined}
 					placeholder={t`Search or type a URL`}
 					aria-label={t`Search or type a URL`}
 					value={value}
 					onChange={(e) => onValueChange(e.target.value)}
 					onKeyDown={handleKeyDown}
-					className="h-8 w-full text-sm"
+					className="h-8 w-full text-sm pointer-coarse:h-11"
 					disabled={isResolving}
 				/>
 				{(isFetching || isResolving) && (
@@ -301,9 +344,16 @@ export function LinkDestinationInput({
 					{pickError}
 				</p>
 			)}
+			{invalid && (
+				<p id={errorId} role="alert" className="px-2 py-1 text-xs text-kumo-danger">
+					{t`This link can't be used. Enter a web address, such as https://example.com.`}
+				</p>
+			)}
 			{searchEnabled && isError && (
 				<p role="alert" className="px-2 py-1 text-xs text-kumo-danger">
-					{t`Search failed. Check your connection and try again.`}
+					{searchUnavailable
+						? t`Content search is unavailable. Paste a URL instead.`
+						: t`Search failed. Check your connection and try again.`}
 				</p>
 			)}
 			{searchEnabled && !isFetching && !isError && results.length === 0 && (

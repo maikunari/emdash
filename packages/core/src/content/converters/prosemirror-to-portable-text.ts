@@ -4,11 +4,12 @@
  * Converts TipTap's ProseMirror JSON format to Portable Text for storage.
  */
 
-import { htmlBlockFields } from "@emdash-cms/admin/html-block";
+import { htmlBlockFields } from "@emdash-cms/internal-utils/html-block";
+import { normalizeAdjacentLinks } from "@emdash-cms/internal-utils/portable-text-links";
 import {
 	UnsafePortableTextTableError,
 	proseMirrorTableToPortableText,
-} from "@emdash-cms/admin/portable-text-table";
+} from "@emdash-cms/internal-utils/portable-text-table";
 
 import { sanitizeGalleryImages } from "./gallery.js";
 import {
@@ -37,7 +38,9 @@ import type {
 	PortableTextCodeBlock,
 	PortableTextHtmlBlock,
 	PortableTextIframeBlock,
+	PortableTextVideoBlock,
 } from "./types.js";
+import { videoBlockFields } from "./video.js";
 
 /**
  * Generate a unique key for Portable Text blocks
@@ -120,6 +123,9 @@ function convertNode(
 
 		case "image":
 			return convertImage(node);
+
+		case "videoBlock":
+			return convertVideo(node);
 
 		case "gallery":
 			return convertGallery(node);
@@ -381,6 +387,17 @@ function convertIframeBlock(node: ProseMirrorNode): PortableTextIframeBlock {
 	return block;
 }
 
+/**
+ * Convert video block to Portable Text
+ */
+function convertVideo(node: ProseMirrorNode): PortableTextVideoBlock {
+	return {
+		_type: "video",
+		_key: portableTextKeyFromAttrs(node.attrs) ?? generateKey(),
+		...videoBlockFields(node.attrs ?? {}),
+	};
+}
+
 function isFrameDimension(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 10_000;
 }
@@ -550,7 +567,16 @@ function convertInlineContent(
 		});
 	}
 
-	return { children, markDefs };
+	return {
+		children,
+		markDefs: normalizeAdjacentLinks(
+			children,
+			markDefs,
+			new Set(
+				nodes.flatMap((node) => portableTextMarkDefsFromMarks(node.marks).map((def) => def._key)),
+			),
+		),
+	};
 }
 
 /**

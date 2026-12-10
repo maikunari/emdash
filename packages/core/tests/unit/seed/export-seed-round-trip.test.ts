@@ -9,9 +9,11 @@ import { MediaRepository } from "../../../src/database/repositories/media.js";
 import { RedirectRepository } from "../../../src/database/repositories/redirect.js";
 import type { Database } from "../../../src/database/types.js";
 import { setDefaultDnsResolver } from "../../../src/import/ssrf.js";
+import { BlockTypeRegistry } from "../../../src/schema/block-type-registry.js";
 import { SchemaRegistry } from "../../../src/schema/registry.js";
 import { applySeed } from "../../../src/seed/apply.js";
 import type { SeedFile } from "../../../src/seed/types.js";
+import { setSiteSettings } from "../../../src/settings/index.js";
 import type { Storage, UploadOptions } from "../../../src/storage/types.js";
 import { setupTestDatabase, teardownTestDatabase } from "../../utils/test-db.js";
 
@@ -425,7 +427,9 @@ describe("exportSeed → applySeed round trip", () => {
 	});
 
 	describe("media", () => {
-		async function createMediaSite(): Promise<{ storageKey: string }> {
+		async function createMediaSite(
+			libraryCaption: string | null = "Library caption",
+		): Promise<{ storageKey: string }> {
 			const registry = new SchemaRegistry(db);
 			await registry.createCollection({ slug: "posts", label: "Posts" });
 			await registry.createField("posts", { slug: "title", label: "Title", type: "string" });
@@ -453,6 +457,7 @@ describe("exportSeed → applySeed round trip", () => {
 				mimeType: "image/png",
 				storageKey,
 				alt: "A cover",
+				caption: libraryCaption ?? undefined,
 				status: "ready",
 			});
 			const value = {
@@ -468,14 +473,174 @@ describe("exportSeed → applySeed round trip", () => {
 				status: "published",
 				data: {
 					title: "Hello",
-					cover: value,
-					attachment: value,
+					cover: { ...value, caption: "Per-use cover" },
+					attachment: { ...value, caption: "" },
 					slides: [{ caption: "First", photo: value }],
 				},
 			});
 
 			return { storageKey };
 		}
+
+		it("exports and restores media nested in content values", async () => {
+			const { storageKey } = await createMediaSite();
+			const media = await db
+				.selectFrom("media")
+				.select(["id", "filename"])
+				.where("storage_key", "=", storageKey)
+				.executeTakeFirstOrThrow();
+			const mediaValue = {
+				provider: "local",
+				id: media.id,
+				filename: media.filename,
+				meta: { storageKey },
+				alt: "Nested alt",
+				caption: "Nested caption",
+			};
+			const inlineAsset = {
+				_type: "reference",
+				_ref: media.id,
+				url: "/old/inline.png",
+				provider: "local",
+			};
+			const nonImageBlocks = [
+				{ _type: "video", asset: { _ref: media.id, url: "/old/video.mp4" } },
+				{ _type: "custom", asset: { _ref: media.id, url: "/old/custom" } },
+			];
+			const registry = new SchemaRegistry(db);
+			await new BlockTypeRegistry(db).createBlockType({
+				slug: "hero",
+				label: "Hero",
+				fields: [
+					{ slug: "image", label: "Image", type: "image" },
+					{ slug: "heading", label: "Heading", type: "string" },
+				],
+			});
+			await registry.createField("posts", { slug: "body", label: "Body", type: "portableText" });
+			await registry.createField("posts", {
+				slug: "layout",
+				label: "Layout",
+				type: "blocks",
+				validation: { allowedTypes: ["hero"] },
+			});
+			await registry.createField("posts", { slug: "extra", label: "Extra", type: "json" });
+			const contentRepo = new ContentRepository(db);
+			const post = await contentRepo.findBySlug("posts", "hello");
+			if (!post) throw new Error("Expected media fixture post");
+			await contentRepo.update("posts", post.id, {
+				data: {
+					...post.data,
+					body: [
+						{
+							_type: "image",
+							_key: "inline",
+							asset: inlineAsset,
+							alt: "Inline",
+							width: 1200,
+							height: 800,
+						},
+						{ _type: "gallery", images: [{ asset: inlineAsset, caption: "Gallery caption" }] },
+						{ nested: { stored: mediaValue } },
+						...nonImageBlocks,
+					],
+					layout: [{ _type: "hero", image: mediaValue, heading: "Keep metadata" }],
+					slides: [{ caption: "First", photo: mediaValue, details: { stored: mediaValue } }],
+					extra: {
+						deep: { stored: mediaValue },
+						unknown: { provider: "local", id: "missing-media" },
+						external: { _type: "reference", _ref: "external-media", provider: "remote" },
+						plain: { id: media.id, value: null },
+						values: [null, false, 0, "text"],
+						missingImage: { _type: "image", asset: { _ref: "missing-media" } },
+					},
+				},
+			});
+
+			const seed = await exportSeed(db, "all", { mediaBaseUrl: MEDIA_BASE_URL });
+			const exported = seed.content?.posts?.[0]?.data;
+			const body = exported?.body as Array<Record<string, unknown>>;
+			const exportedMedia = {
+				$media: expect.objectContaining({
+					url: `${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
+					alt: "Nested alt",
+					caption: "Nested caption",
+				}),
+			};
+			const exportedAsset = {
+				$media: expect.objectContaining({
+					url: `${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
+					alt: "A cover",
+					caption: "Library caption",
+				}),
+			};
+			expect(body[0]).toEqual(
+				expect.objectContaining({
+					_type: "image",
+					alt: "Inline",
+					width: 1200,
+					height: 800,
+					asset: exportedAsset,
+				}),
+			);
+			expect(body[1]).toEqual({
+				_type: "gallery",
+				images: [{ asset: exportedAsset, caption: "Gallery caption" }],
+			});
+			expect(body[2]).toEqual({ nested: { stored: exportedMedia } });
+			expect(body.slice(3)).toEqual(nonImageBlocks);
+			expect(exported?.layout).toEqual([
+				{ _type: "hero", image: exportedMedia, heading: "Keep metadata" },
+			]);
+			expect(exported?.slides).toEqual([
+				{ caption: "First", photo: exportedMedia, details: { stored: exportedMedia } },
+			]);
+			expect(exported?.extra).toEqual({
+				deep: { stored: exportedMedia },
+				unknown: { provider: "local", id: "missing-media" },
+				external: { _type: "reference", _ref: "external-media", provider: "remote" },
+				plain: { id: media.id, value: null },
+				values: [null, false, 0, "text"],
+				missingImage: { _type: "image", asset: { _ref: "missing-media" } },
+			});
+
+			await applyToFreshDatabase(seed, async (restored) => {
+				const restoredPost = await new ContentRepository(restored).findBySlug("posts", "hello");
+				const restoredData = restoredPost?.data;
+				const restoredMedia = await restored.selectFrom("media").select("id").execute();
+				const restoredIds = new Set(restoredMedia.map((row) => row.id));
+				expect(restoredIds.has(media.id)).toBe(false);
+				type RestoredBodyItem = {
+					asset?: { _ref?: string };
+					images?: Array<{ asset?: { _ref?: string } }>;
+				};
+				const restoredBody = restoredData?.body as RestoredBodyItem[];
+				expect(restoredBody.slice(3)).toEqual(nonImageBlocks);
+				expect(restoredIds.has(restoredBody[0]?.asset?._ref ?? "")).toBe(true);
+				expect(restoredIds.has(restoredBody[1]?.images?.[0]?.asset?._ref ?? "")).toBe(true);
+				const restoredHero = (
+					restoredData?.layout as
+						| Array<{
+								image?: { id?: string; alt?: string; caption?: string };
+								heading?: string;
+						  }>
+						| undefined
+				)?.[0];
+				expect(restoredIds.has(restoredHero?.image?.id ?? "")).toBe(true);
+				const restoredSlides = restoredData?.slides as Array<{
+					photo?: { id?: string };
+					details?: { stored?: { id?: string } };
+				}>;
+				expect(restoredIds.has(restoredSlides[0]?.photo?.id ?? "")).toBe(true);
+				expect(restoredIds.has(restoredSlides[0]?.details?.stored?.id ?? "")).toBe(true);
+				expect(restoredBody[0]).toEqual(
+					expect.objectContaining({ alt: "Inline", width: 1200, height: 800 }),
+				);
+				expect(restoredHero?.heading).toBe("Keep metadata");
+				expect(restoredHero?.image).toEqual(
+					expect.objectContaining({ alt: "Nested alt", caption: "Nested caption" }),
+				);
+			});
+		});
 
 		it("emits absolute media URLs when given a base URL", async () => {
 			const { storageKey } = await createMediaSite();
@@ -487,11 +652,62 @@ describe("exportSeed → applySeed round trip", () => {
 				$media: expect.objectContaining({
 					url: `${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
 					filename: "cover.png",
+					caption: "Library caption",
+					libraryCaption: "Library caption",
 				}),
 			};
-			expect(post?.data.cover).toEqual(expected);
-			expect(post?.data.attachment).toEqual(expected);
+			expect(post?.data.cover).toEqual({
+				$media: expect.objectContaining({
+					url: `${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
+					filename: "cover.png",
+					caption: "Per-use cover",
+					libraryCaption: "Library caption",
+				}),
+			});
+			expect(post?.data.attachment).toEqual({
+				$media: expect.objectContaining({
+					url: `${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
+					filename: "cover.png",
+					caption: "",
+					libraryCaption: "Library caption",
+				}),
+			});
 			expect(post?.data.slides).toEqual([{ caption: "First", photo: expected }]);
+		});
+
+		it("exports legacy meta captions, including an explicit empty caption", async () => {
+			const { storageKey } = await createMediaSite();
+			const media = await db
+				.selectFrom("media")
+				.select(["id", "filename"])
+				.where("storage_key", "=", storageKey)
+				.executeTakeFirst();
+			const contentRepo = new ContentRepository(db);
+			const post = await contentRepo.findBySlug("posts", "hello");
+			if (!media || !post) throw new Error("Expected media and post fixtures");
+
+			await contentRepo.update("posts", post.id, {
+				data: {
+					...post.data,
+					cover: {
+						provider: "local",
+						id: media.id,
+						filename: media.filename,
+						meta: { storageKey, caption: "Legacy credit" },
+					},
+					attachment: {
+						provider: "local",
+						id: media.id,
+						filename: media.filename,
+						meta: { storageKey, caption: "" },
+					},
+				},
+			});
+
+			const seed = await exportSeed(db, "all", { mediaBaseUrl: MEDIA_BASE_URL });
+			const exported = seed.content?.posts?.[0];
+			expect(exported?.data.cover).toMatchObject({ $media: { caption: "Legacy credit" } });
+			expect(exported?.data.attachment).toMatchObject({ $media: { caption: "" } });
 		});
 
 		it("re-uploads exported media into the restored site", async () => {
@@ -504,18 +720,49 @@ describe("exportSeed → applySeed round trip", () => {
 				const media = await restored.selectFrom("media").select("id").execute();
 				const restoredIds = new Set(media.map((m) => m.id));
 
-				const cover = post?.data.cover as { id?: string } | null;
-				const attachment = post?.data.attachment as { id?: string } | null;
-				const slides = post?.data.slides as Array<{ photo: { id?: string } | null }>;
+				const cover = post?.data.cover as { id?: string; caption?: string } | null;
+				const attachment = post?.data.attachment as { id?: string; caption?: string } | null;
+				const slides = post?.data.slides as Array<{
+					photo: { id?: string; caption?: string } | null;
+				}>;
 				expect(restoredIds.has(cover?.id ?? "")).toBe(true);
 				expect(restoredIds.has(attachment?.id ?? "")).toBe(true);
 				expect(restoredIds.has(slides[0]?.photo?.id ?? "")).toBe(true);
+				expect(cover?.caption).toBe("Per-use cover");
+				expect(attachment?.caption).toBe("");
+				expect(slides[0]?.photo?.caption).toBe("Library caption");
+				const restoredMedia = await restored
+					.selectFrom("media")
+					.select("caption")
+					.executeTakeFirstOrThrow();
+				expect(restoredMedia.caption).toBe("Library caption");
 			});
 			expect(mockFetch).toHaveBeenCalledWith(
 				`${MEDIA_BASE_URL}/_emdash/api/media/file/${storageKey}`,
 				expect.anything(),
 			);
 		});
+
+		it.each(["", null])(
+			"restores library default %j independently of per-use captions",
+			async (libraryCaption) => {
+				await createMediaSite(libraryCaption);
+				const seed = await exportSeed(db, "all", { mediaBaseUrl: MEDIA_BASE_URL });
+				expect(seed.content?.posts?.[0]?.data.cover).toMatchObject({
+					$media: { caption: "Per-use cover", libraryCaption },
+				});
+				await applyToFreshDatabase(seed, async (restored) => {
+					const media = await restored
+						.selectFrom("media")
+						.select("caption")
+						.executeTakeFirstOrThrow();
+					expect(media.caption).toBe(libraryCaption);
+					const post = await new ContentRepository(restored).findBySlug("posts", "hello");
+					expect(post?.data.cover).toHaveProperty("caption", "Per-use cover");
+					expect(post?.data.attachment).toHaveProperty("caption", "");
+				});
+			},
+		);
 
 		it("warns that site-relative media URLs cannot be imported", async () => {
 			const { storageKey } = await createMediaSite();
@@ -609,5 +856,13 @@ describe("exportSeed → applySeed round trip", () => {
 				venue_code: false,
 			});
 		});
+	});
+
+	it("keeps the Site URL out of exported seeds", async () => {
+		await setSiteSettings({ title: "Demo", url: "https://demo.example" }, db);
+
+		const seed = await exportSeed(db);
+
+		expect(seed.settings).toEqual({ title: "Demo" });
 	});
 });

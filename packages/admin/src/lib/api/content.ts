@@ -5,9 +5,10 @@
 import { i18n } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 
+import { apiPath, withQuery } from "../../api-path.js";
 import type { BylineCreditInput, BylineSummary } from "./bylines.js";
 import {
-	API_BASE,
+	API_BASE_PATH,
 	apiFetch,
 	parseApiResponse,
 	throwResponseError,
@@ -107,8 +108,13 @@ export async function fetchTranslations(
 	collection: string,
 	id: string,
 ): Promise<TranslationsResponse> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/translations`);
-	return parseApiResponse<TranslationsResponse>(response, "Failed to fetch translations");
+	const response = await apiFetch(
+		apiPath`${API_BASE_PATH}/content/${collection}/${id}/translations`,
+	);
+	return parseApiResponse<TranslationsResponse>(
+		response,
+		i18n._(msg`Failed to fetch translations`),
+	);
 }
 
 /** Input for updating SEO fields on content */
@@ -132,6 +138,11 @@ export interface UpdateContentInput {
 	seo?: ContentSeoInput;
 	/** Reference-field edges to replace atomically, keyed by field slug. */
 	references?: Record<string, string[]>;
+	/**
+	 * The bylines and reference selections this save was based on, as a read returned them. The
+	 * server refuses the save with `LIST_CONFLICT` when a stored list differs.
+	 */
+	expected?: { bylines?: BylineCreditInput[]; references?: Record<string, string[]> };
 	/**
 	 * Optimistic-concurrency token from the last read. When present, the
 	 * server rejects the write with 409 if the entry changed since that read,
@@ -166,6 +177,8 @@ export async function fetchContentList(
 	collection: string,
 	options?: {
 		cursor?: string;
+		/** 1-based page number; use instead of `cursor` for numbered pages with a `total`. */
+		page?: number;
 		limit?: number;
 		status?: string;
 		locale?: string;
@@ -199,6 +212,7 @@ export async function fetchContentList(
 ): Promise<FindManyResult<ContentItem>> {
 	const params = new URLSearchParams();
 	if (options?.cursor) params.set("cursor", options.cursor);
+	if (options?.page !== undefined) params.set("page", String(options.page));
 	if (options?.limit) params.set("limit", String(options.limit));
 	if (options?.status) params.set("status", options.status);
 	if (options?.locale) params.set("locale", options.locale);
@@ -224,29 +238,33 @@ export async function fetchContentList(
 		params.set("includeInferredBylines", "1");
 	}
 
-	const url = `${API_BASE}/content/${collection}${params.toString() ? `?${params}` : ""}`;
+	const url = withQuery(apiPath`${API_BASE_PATH}/content/${collection}`, params);
 	const response = await apiFetch(url);
-	return parseApiResponse<FindManyResult<ContentItem>>(response, "Failed to fetch content");
+	return parseApiResponse<FindManyResult<ContentItem>>(
+		response,
+		i18n._(msg`Failed to fetch content`),
+	);
 }
 
 /** A distinct content author, for the admin author filter. */
 export interface ContentAuthor {
 	id: string;
 	name: string | null;
-	email: string;
+	/** Omitted for callers without `users:read`. */
+	email?: string;
 	avatarUrl: string | null;
 }
 
 /**
  * Fetch the distinct authors of a collection's content. Gated on
- * `content:read`, so unlike the user-management API it's available to any
- * editor. Returns only users who have authored at least one live entry.
+ * `content:read_drafts`, so unlike the user-management API it's available to
+ * any editor. Returns only users who have authored at least one live entry.
  */
 export async function fetchContentAuthors(collection: string): Promise<ContentAuthor[]> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/authors`);
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}/authors`);
 	const data = await parseApiResponse<{ items: ContentAuthor[] }>(
 		response,
-		"Failed to fetch content authors",
+		i18n._(msg`Failed to fetch content authors`),
 	);
 	return data.items;
 }
@@ -261,11 +279,12 @@ export async function fetchContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}${query}`);
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}`, params),
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to fetch content",
+		i18n._(msg`Failed to fetch content`),
 	);
 	// The server returns `_rev` at the envelope level, not inside `item`.
 	// Lift it onto the item so the editor can echo it back on save (#2121).
@@ -279,7 +298,7 @@ export async function createContent(
 	collection: string,
 	input: Omit<CreateContentInput, "type">,
 ): Promise<ContentItem> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}`, {
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
@@ -294,7 +313,7 @@ export async function createContent(
 	});
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to create content",
+		i18n._(msg`Failed to create content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -310,15 +329,17 @@ export async function updateContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}${query}`, {
-		method: "PUT",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify(input),
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}`, params),
+		{
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(input),
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to update content",
+		i18n._(msg`Failed to update content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -333,10 +354,12 @@ export async function deleteContent(
 ): Promise<void> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}${query}`, {
-		method: "DELETE",
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}`, params),
+		{
+			method: "DELETE",
+		},
+	);
 	if (!response.ok) await throwResponseError(response, i18n._(msg`Failed to delete content`));
 }
 
@@ -347,20 +370,23 @@ export async function fetchTrashedContent(
 	collection: string,
 	options?: {
 		cursor?: string;
+		/** 1-based page number; use instead of `cursor` for numbered pages with a `total`. */
+		page?: number;
 		limit?: number;
 		locale?: string;
 	},
 ): Promise<FindManyResult<TrashedContentItem>> {
 	const params = new URLSearchParams();
 	if (options?.cursor) params.set("cursor", options.cursor);
+	if (options?.page !== undefined) params.set("page", String(options.page));
 	if (options?.limit) params.set("limit", String(options.limit));
 	if (options?.locale) params.set("locale", options.locale);
 
-	const url = `${API_BASE}/content/${collection}/trash${params.toString() ? `?${params}` : ""}`;
+	const url = withQuery(apiPath`${API_BASE_PATH}/content/${collection}/trash`, params);
 	const response = await apiFetch(url);
 	return parseApiResponse<FindManyResult<TrashedContentItem>>(
 		response,
-		"Failed to fetch trashed content",
+		i18n._(msg`Failed to fetch trashed content`),
 	);
 }
 
@@ -368,7 +394,7 @@ export async function fetchTrashedContent(
  * Restore content from trash
  */
 export async function restoreContent(collection: string, id: string): Promise<void> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/restore`, {
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}/${id}/restore`, {
 		method: "POST",
 	});
 	if (!response.ok) await throwResponseError(response, i18n._(msg`Failed to restore content`));
@@ -378,7 +404,7 @@ export async function restoreContent(collection: string, id: string): Promise<vo
  * Permanently delete content (cannot be undone)
  */
 export async function permanentDeleteContent(collection: string, id: string): Promise<void> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/permanent`, {
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}/${id}/permanent`, {
 		method: "DELETE",
 	});
 	if (!response.ok)
@@ -389,12 +415,12 @@ export async function permanentDeleteContent(collection: string, id: string): Pr
  * Duplicate content (creates a draft copy)
  */
 export async function duplicateContent(collection: string, id: string): Promise<ContentItem> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/duplicate`, {
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}/${id}/duplicate`, {
 		method: "POST",
 	});
 	const data = await parseApiResponse<{ item: ContentItem }>(
 		response,
-		"Failed to duplicate content",
+		i18n._(msg`Failed to duplicate content`),
 	);
 	return data.item;
 }
@@ -410,15 +436,17 @@ export async function scheduleContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/schedule${query}`, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ scheduledAt }),
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}/schedule`, params),
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ scheduledAt }),
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to schedule content",
+		i18n._(msg`Failed to schedule content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -433,13 +461,15 @@ export async function unscheduleContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/schedule${query}`, {
-		method: "DELETE",
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}/schedule`, params),
+		{
+			method: "DELETE",
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to unschedule content",
+		i18n._(msg`Failed to unschedule content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -461,11 +491,14 @@ export async function getPreviewUrl(
 	},
 ): Promise<PreviewUrlResponse | null> {
 	try {
-		const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/preview-url`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(options || {}),
-		});
+		const response = await apiFetch(
+			apiPath`${API_BASE_PATH}/content/${collection}/${id}/preview-url`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(options || {}),
+			},
+		);
 
 		if (response.status === 500) {
 			// Preview not configured — check error code without consuming body for parseApiResponse
@@ -506,15 +539,17 @@ export async function publishContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/publish${query}`, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ _rev: options?._rev }),
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}/publish`, params),
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ _rev: options?._rev }),
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to publish content",
+		i18n._(msg`Failed to publish content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -529,15 +564,17 @@ export async function unpublishContent(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/unpublish${query}`, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ _rev: options?._rev }),
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}/unpublish`, params),
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ _rev: options?._rev }),
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to unpublish content",
+		i18n._(msg`Failed to unpublish content`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -552,13 +589,15 @@ export async function discardDraft(
 ): Promise<ContentItem> {
 	const params = new URLSearchParams();
 	if (options?.locale) params.set("locale", options.locale);
-	const query = params.toString() ? `?${params}` : "";
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/discard-draft${query}`, {
-		method: "POST",
-	});
+	const response = await apiFetch(
+		withQuery(apiPath`${API_BASE_PATH}/content/${collection}/${id}/discard-draft`, params),
+		{
+			method: "POST",
+		},
+	);
 	const data = await parseApiResponse<{ item: ContentItem; _rev?: string }>(
 		response,
-		"Failed to discard draft",
+		i18n._(msg`Failed to discard draft`),
 	);
 	return { ...data.item, _rev: data._rev };
 }
@@ -574,12 +613,12 @@ export async function compareRevisions(
 	live: Record<string, unknown> | null;
 	draft: Record<string, unknown> | null;
 }> {
-	const response = await apiFetch(`${API_BASE}/content/${collection}/${id}/compare`);
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/content/${collection}/${id}/compare`);
 	return parseApiResponse<{
 		hasChanges: boolean;
 		live: Record<string, unknown> | null;
 		draft: Record<string, unknown> | null;
-	}>(response, "Failed to compare revisions");
+	}>(response, i18n._(msg`Failed to compare revisions`));
 }
 
 // =============================================================================
@@ -595,8 +634,24 @@ export interface Revision {
 	createdAt: string;
 }
 
+export interface RevisionAuthor {
+	id: string;
+	/** `null` when the account has no display name. */
+	name: string | null;
+}
+
+export interface RevisionListItem extends Revision {
+	/** `null` when no author was recorded or the account no longer exists. */
+	author: RevisionAuthor | null;
+	/**
+	 * Everyone who edited the revision since the one before it, latest first. An entry is `null`
+	 * when the account no longer exists. `null` means its author alone.
+	 */
+	editedBy: Array<RevisionAuthor | null> | null;
+}
+
 export interface RevisionListResponse {
-	items: Revision[];
+	items: RevisionListItem[];
 	total: number;
 }
 
@@ -606,25 +661,53 @@ export interface RevisionListResponse {
 export async function fetchRevisions(
 	collection: string,
 	entryId: string,
-	options?: { limit?: number },
+	options?: { limit?: number; signal?: AbortSignal },
 ): Promise<RevisionListResponse> {
 	const params = new URLSearchParams();
 	if (options?.limit) params.set("limit", String(options.limit));
 
-	const url = `${API_BASE}/content/${collection}/${entryId}/revisions${params.toString() ? `?${params}` : ""}`;
-	const response = await apiFetch(url);
-	return parseApiResponse<RevisionListResponse>(response, "Failed to fetch revisions");
+	const url = withQuery(
+		apiPath`${API_BASE_PATH}/content/${collection}/${entryId}/revisions`,
+		params,
+	);
+	const response = await apiFetch(url, { signal: options?.signal });
+	return parseApiResponse<RevisionListResponse>(response, i18n._(msg`Failed to fetch revisions`));
+}
+
+/**
+ * Everyone who edited a content item in the revisions newer than `since`, newest first and once
+ * each, or everyone who edited it when `since` is `null`. An entry is `null` when the account no
+ * longer exists.
+ */
+export async function fetchRevisionEditors(
+	collection: string,
+	entryId: string,
+	options: { since: string | null; signal?: AbortSignal },
+): Promise<Array<RevisionAuthor | null>> {
+	const params = new URLSearchParams();
+	if (options.since) params.set("since", options.since);
+
+	const url = withQuery(
+		apiPath`${API_BASE_PATH}/content/${collection}/${entryId}/revisions/editors`,
+		params,
+	);
+	const response = await apiFetch(url, { signal: options.signal });
+	const data = await parseApiResponse<{ items: Array<RevisionAuthor | null> }>(
+		response,
+		i18n._(msg`Failed to fetch revision editors`),
+	);
+	return data.items;
 }
 
 /**
  * Get a specific revision
  */
 export async function fetchRevision(revisionId: string): Promise<Revision> {
-	const response = await apiFetch(`${API_BASE}/revisions/${revisionId}`);
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/revisions/${revisionId}`);
 
 	if (!response.ok) {
 		if (response.status === 404) {
-			throw new Error(`Revision not found: ${revisionId}`);
+			throw new Error(i18n._(msg`Revision not found: ${revisionId}`));
 		}
 		await throwResponseError(response, i18n._(msg`Failed to fetch revision`));
 	}
@@ -640,13 +723,13 @@ export async function fetchRevision(revisionId: string): Promise<Revision> {
  * Restore a revision (updates content to this revision's data)
  */
 export async function restoreRevision(revisionId: string): Promise<ContentItem> {
-	const response = await apiFetch(`${API_BASE}/revisions/${revisionId}/restore`, {
+	const response = await apiFetch(apiPath`${API_BASE_PATH}/revisions/${revisionId}/restore`, {
 		method: "POST",
 	});
 
 	if (!response.ok) {
 		if (response.status === 404) {
-			throw new Error(`Revision not found: ${revisionId}`);
+			throw new Error(i18n._(msg`Revision not found: ${revisionId}`));
 		}
 		await throwResponseError(response, i18n._(msg`Failed to restore revision`));
 	}

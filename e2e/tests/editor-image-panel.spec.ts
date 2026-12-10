@@ -17,7 +17,7 @@ test.describe("Editor image panel", () => {
 		await admin.goToNewContent("posts");
 		await admin.waitForLoading();
 
-		await page.getByRole("button", { name: "Insert Image" }).click();
+		await page.getByRole("button", { name: "Insert image" }).click();
 		const picker = page.getByRole("dialog", { name: "Select image" });
 		await picker.getByRole("tab", { name: "From URL" }).click();
 		await picker.getByLabel("Image URL").fill(EXTERNAL_IMAGE_URL);
@@ -134,6 +134,8 @@ test.describe("Editor image panel", () => {
 		try {
 			await page.waitForURL((url) => url.pathname.endsWith(`/posts/${id}`));
 			await page.reload();
+			await admin.waitForShell();
+			await admin.waitForLoading();
 			await expect(updatedImage).toBeVisible();
 			expect(
 				await updatedImage.evaluate(

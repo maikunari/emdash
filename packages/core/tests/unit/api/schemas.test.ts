@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
 	contentCreateBody,
 	contentListQuery,
+	contentTrashQuery,
 	contentUpdateBody,
 	createFieldBody,
 	updateFieldBody,
@@ -198,6 +199,13 @@ describe("localeCode validator", () => {
 		expect(contentListQuery.parse({ status: "pending" }).status).toBe("pending");
 	});
 
+	it("content list and trash queries take a numbered page, but not with a cursor", () => {
+		for (const query of [contentListQuery, contentTrashQuery]) {
+			expect(query.parse({ page: "2" }).page).toBe(2);
+			expect(() => query.parse({ page: "2", cursor: "cursor" })).toThrow();
+		}
+	});
+
 	it("contentListQuery parses bounded indexed field filters", () => {
 		const result = contentListQuery.parse({
 			fieldFilters: JSON.stringify({
@@ -316,6 +324,27 @@ describe("httpUrl validator", () => {
 });
 
 describe("createFieldBody / updateFieldBody — allowedMimeTypes", () => {
+	it("preserves allowedMimeTypes on image repeater sub-fields", () => {
+		const result = createFieldBody.parse({
+			slug: "cards",
+			label: "Cards",
+			type: "repeater",
+			validation: {
+				subFields: [
+					{
+						slug: "logo",
+						label: "Logo",
+						type: "image",
+						validation: { allowedMimeTypes: ["image/svg+xml"] },
+					},
+				],
+			},
+		});
+		expect(result.validation?.subFields?.[0]?.validation?.allowedMimeTypes).toEqual([
+			"image/svg+xml",
+		]);
+	});
+
 	it("preserves allowedMimeTypes through createFieldBody parse", () => {
 		const result = createFieldBody.parse({
 			slug: "attachment",

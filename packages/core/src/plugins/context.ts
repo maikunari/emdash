@@ -23,7 +23,10 @@ import { createRedirectBody, updateRedirectBody } from "../api/schemas/redirects
 import { CommentRepository, type Comment } from "../database/repositories/comment.js";
 import { ContentRepository } from "../database/repositories/content.js";
 import { EntryLockRepository } from "../database/repositories/entry-locks.js";
-import { MediaRepository } from "../database/repositories/media.js";
+import {
+	MediaRepository,
+	SIGNED_UPLOAD_URL_EXPIRES_IN_SECONDS,
+} from "../database/repositories/media.js";
 import { OptionsRepository } from "../database/repositories/options.js";
 import { PluginStorageRepository } from "../database/repositories/plugin-storage.js";
 import {
@@ -40,13 +43,17 @@ import { TaxonomyRepository, type Taxonomy } from "../database/repositories/taxo
 import { UserRepository } from "../database/repositories/user.js";
 import { withTransaction } from "../database/transaction.js";
 import type { Database } from "../database/types.js";
+// oxlint-disable-next-line no-restricted-imports -- plugin HTTP access keeps its own redirect rules
+import { fetchResolvedTarget } from "../egress/host-fetch.js";
 import { getI18nConfig, resolveContentCreateLocale } from "../i18n/config.js";
 import {
-	resolveAndValidateExternalUrl,
+	resolveAndValidateExternalUrlTarget,
+	type ResolvedExternalUrlTarget,
 	SsrfError,
 	stripCredentialHeaders,
 } from "../import/ssrf.js";
 import { enrichImageMetadata } from "../media/enrich.js";
+import { isRouteCachedMedia } from "../media/image-endpoint.js";
 import { matchesMimeAllowlist, normalizeMime } from "../media/mime.js";
 import { markContentMediaUsageCollectionStaleSafely } from "../media/usage/content-refresh.js";
 import { SchemaRegistry } from "../schema/registry.js";
@@ -188,11 +195,9 @@ export function createKVAccess(
 				: await optionsRepo.getByPrefix(fullPrefix);
 			const result: Array<{ key: string; value: unknown }> = [];
 			for (const [fullKey, value] of entriesMap) {
-				if (includesSettings && fullKey.startsWith(`${prefix}settings:`)) continue;
-				result.push({
-					key: fullKey.slice(prefix.length),
-					value,
-				});
+				const key = fullKey.slice(prefix.length);
+				if (!fullKey.startsWith(fullPrefix) || key.startsWith("settings:")) continue;
+				result.push({ key, value });
 			}
 			if (includesSettings) {
 				const settingPrefix = requestedPrefix.startsWith("settings:")
@@ -403,8 +408,7 @@ export function createTaxonomyAccess(db: Kysely<Database>): TaxonomyAccess {
 
 	return {
 		async getAll(options?: TaxonomyReadOptions): Promise<TaxonomyDefInfo[]> {
-			let query = selectTaxonomyDefs(db);
-			if (options?.locale !== undefined) query = query.where("d.locale", "=", options.locale);
+			const query = selectTaxonomyDefs(db, options?.locale);
 			const rows = await query.orderBy("d.name", "asc").execute();
 			return rows.map((row) => ({
 				name: row.name,
@@ -1021,6 +1025,8 @@ export function createMediaAccessWithWrite(
 		| ((filename: string, contentType: string) => Promise<{ uploadUrl: string; mediaId: string }>)
 		| undefined,
 	storage?: Storage,
+	imagePlaceholders = true,
+	invalidateMedia?: (storageKey: string) => Promise<void>,
 ): MediaAccessWithWrite {
 	const mediaRepo = new MediaRepository(db);
 	const readAccess = createMediaAccess(db);
@@ -1047,7 +1053,7 @@ export function createMediaAccessWithWrite(
 				const signed = await storage.getSignedUploadUrl({
 					key: storageKey,
 					contentType: mimeType,
-					expiresIn: 3600,
+					expiresIn: SIGNED_UPLOAD_URL_EXPIRES_IN_SECONDS,
 				});
 
 				return { uploadUrl: signed.url, mediaId: media.id };
@@ -1080,7 +1086,9 @@ export function createMediaAccessWithWrite(
 			});
 
 			// Derive dimensions + LQIP placeholders (no-op for non-images).
-			const enriched = await enrichImageMetadata(new Uint8Array(bytes), mimeType);
+			const enriched = await enrichImageMetadata(new Uint8Array(bytes), mimeType, {
+				placeholders: imagePlaceholders,
+			});
 
 			// Create DB record — clean up storage on failure
 			let media;
@@ -1124,6 +1132,12 @@ export function createMediaAccessWithWrite(
 			// 404s. Matches the invalidation in
 			// `EmDashRuntime.handleMediaDelete`.
 			invalidateSiteSettingsCache();
+			if (
+				result.data.storageDeleted &&
+				isRouteCachedMedia(result.data.storageKey, result.data.mimeType)
+			) {
+				await invalidateMedia?.(result.data.storageKey);
+			}
 			return true;
 		},
 	};
@@ -1147,7 +1161,7 @@ function stripTrailingDots(value: string): string {
  * Patterns: "*" matches all, "*.example.com" matches subdomains AND bare "example.com",
  * "api.example.com" matches exactly.
  */
-function isHostAllowed(host: string, allowedHosts: string[]): boolean {
+function isHostAllowed(host: string, allowedHosts: readonly string[]): boolean {
 	const normalizedHost = stripTrailingDots(host.toLowerCase());
 	return allowedHosts.some((pattern) => {
 		const normalizedPattern = stripTrailingDots(pattern.toLowerCase());
@@ -1169,15 +1183,45 @@ function tryParsePluginHttpTarget(url: string): URL | null {
 	}
 }
 
-async function validatePluginHttpTarget(pluginId: string, url: string): Promise<URL> {
+async function validatePluginHttpTarget(
+	pluginId: string,
+	url: string,
+): Promise<ResolvedExternalUrlTarget> {
+	const target = tryParsePluginHttpTarget(url);
+	// RFC 6761 reserves .localhost and its subdomains for loopback.
+	if (target && stripTrailingDots(target.hostname.toLowerCase()).endsWith(".localhost")) {
+		throw new Error(
+			`Plugin "${pluginId}": blocked fetch to "${target.hostname}": URLs targeting internal hosts are not allowed`,
+		);
+	}
 	try {
-		return await resolveAndValidateExternalUrl(url);
+		return await resolveAndValidateExternalUrlTarget(url);
 	} catch (error) {
 		const message = error instanceof SsrfError ? error.message : "SSRF validation failed";
-		const target = tryParsePluginHttpTarget(url);
 		throw new Error(
 			`Plugin "${pluginId}": blocked fetch to "${target ? target.hostname : "invalid URL"}": ${message}`,
 			{ cause: error },
+		);
+	}
+}
+
+/** Throws unless `url` targets a host the plugin's allowlist permits. */
+export function assertPluginHttpHostAllowed(
+	pluginId: string,
+	allowedHosts: readonly string[],
+	url: string,
+): void {
+	if (allowedHosts.length === 0) {
+		throw new Error(
+			`Plugin "${pluginId}" has no allowed hosts configured. ` +
+				`Add hosts to the plugin's allowedHosts array to enable HTTP requests.`,
+		);
+	}
+	const target = tryParsePluginHttpTarget(url);
+	if (target && !isHostAllowed(target.hostname, allowedHosts)) {
+		throw new Error(
+			`Plugin "${pluginId}" is not allowed to fetch from host "${target.hostname}". ` +
+				`Allowed hosts: ${allowedHosts.join(", ")}`,
 		);
 	}
 }
@@ -1190,41 +1234,26 @@ async function validatePluginHttpTarget(pluginId: string, url: string): Promise<
 export function createHttpAccess(
 	pluginId: string,
 	allowedHosts: string[],
-	fetchImpl: typeof fetch = globalThis.fetch,
+	fetchImpl?: typeof globalThis.fetch,
 ): HttpAccess {
 	return {
 		async fetch(url: string, init?: RequestInit): Promise<Response> {
-			// Deny by default — plugins must declare allowed hosts
-			if (allowedHosts.length === 0) {
-				throw new Error(
-					`Plugin "${pluginId}" has no allowed hosts configured. ` +
-						`Add hosts to the plugin's allowedHosts array to enable HTTP requests.`,
-				);
-			}
-
 			let currentUrl = url;
 			let currentInit = init;
 			let requestBuffered = false;
 			let redirected = false;
 
 			for (let i = 0; i <= MAX_PLUGIN_REDIRECTS; i++) {
-				const target = tryParsePluginHttpTarget(currentUrl);
-				if (target && !isHostAllowed(target.hostname, allowedHosts)) {
-					throw new Error(
-						`Plugin "${pluginId}" is not allowed to fetch from host "${target.hostname}". ` +
-							`Allowed hosts: ${allowedHosts.join(", ")}`,
-					);
-				}
-				await validatePluginHttpTarget(pluginId, currentUrl);
+				assertPluginHttpHostAllowed(pluginId, allowedHosts, currentUrl);
+				const approved = await validatePluginHttpTarget(pluginId, currentUrl);
 				if (!requestBuffered) {
 					currentInit = await bufferPluginHttpRequest(currentInit);
 					requestBuffered = true;
 				}
 
-				const response = await fetchImpl(currentUrl, {
-					...currentInit,
-					redirect: "manual",
-				});
+				const response = fetchImpl
+					? await fetchImpl(currentUrl, { ...currentInit, redirect: "manual" })
+					: await fetchResolvedTarget(approved, currentInit);
 
 				const location = response.headers.get("Location");
 				if (location === null) {
@@ -1267,7 +1296,7 @@ export function createHttpAccess(
  */
 export function createUnrestrictedHttpAccess(
 	pluginId: string,
-	fetchImpl: typeof fetch = globalThis.fetch,
+	fetchImpl?: typeof globalThis.fetch,
 ): HttpAccess {
 	return {
 		async fetch(url: string, init?: RequestInit): Promise<Response> {
@@ -1277,16 +1306,15 @@ export function createUnrestrictedHttpAccess(
 			let redirected = false;
 
 			for (let i = 0; i <= MAX_PLUGIN_REDIRECTS; i++) {
-				await validatePluginHttpTarget(pluginId, currentUrl);
+				const approved = await validatePluginHttpTarget(pluginId, currentUrl);
 				if (!requestBuffered) {
 					currentInit = await bufferPluginHttpRequest(currentInit);
 					requestBuffered = true;
 				}
 
-				const response = await fetchImpl(currentUrl, {
-					...currentInit,
-					redirect: "manual",
-				});
+				const response = fetchImpl
+					? await fetchImpl(currentUrl, { ...currentInit, redirect: "manual" })
+					: await fetchResolvedTarget(approved, currentInit);
 
 				const location = response.headers.get("Location");
 				if (location === null) {
@@ -1394,7 +1422,7 @@ const TRAILING_SLASH_RE = /\/$/;
 export interface SiteInfoOptions {
 	/** Site name from options table */
 	siteName?: string;
-	/** Site URL from options table or Astro config */
+	/** Site URL, resolved by the runtime in the same order as links in emails */
 	siteUrl?: string;
 	/** Site locale from options table */
 	locale?: string;
@@ -1403,12 +1431,8 @@ export interface SiteInfoOptions {
 }
 
 /**
- * Create site info from config and settings.
- *
- * Resolution order for URL:
- * 1. options table (emdash:site_url)
- * 2. Astro `site` config
- * 3. fallback to empty string
+ * Create site info from config and settings. A missing URL becomes an
+ * empty string.
  */
 export function createSiteInfo(options: SiteInfoOptions): SiteInfo {
 	return {
@@ -1558,6 +1582,8 @@ export interface PluginContextFactoryOptions {
 	 * client IP the core auth path does.
 	 */
 	trustedProxyHeaders?: string[];
+	/** Whether media uploads should generate server-side image placeholders. */
+	imagePlaceholders?: boolean;
 	commentModerate?: (
 		pluginId: string,
 		id: string,
@@ -1573,8 +1599,19 @@ export interface ContentActionCallbacks {
 		invocationId: string,
 		invalidateContentCache?: (tags: string[]) => Promise<void>,
 	): void;
-	/** Release queued after-hooks; `final: false` keeps late actions self-scheduling after timeout. */
+	/** Release queued after-hooks; `final: false` keeps late content hooks self-scheduling after timeout. */
 	flush(pluginId: string, invocationId?: string, final?: boolean): Promise<void>;
+	/**
+	 * Purge cached responses for a storage key after a plugin deleted its file. Never throws.
+	 * Within an active invocation, including one released after timeout, the purge is queued for
+	 * the invocation's next flush or grace-period expiry. Execution requires the host to remain alive.
+	 */
+	invalidateMedia?(
+		pluginId: string,
+		storageKey: string,
+		invocationId?: string,
+		invalidateContentCache?: (tags: string[]) => Promise<void>,
+	): Promise<void>;
 	getVersioned(
 		pluginId: string,
 		collection: string,
@@ -1625,6 +1662,15 @@ export interface ContentActionCallbacks {
 		invocationId?: string,
 		invalidateContentCache?: (tags: string[]) => Promise<void>,
 	): Promise<VersionedContentItem>;
+	/** Save a plugin's update to an entry through the same path as the REST API. */
+	update?(
+		pluginId: string,
+		collection: string,
+		id: string,
+		data: ContentWriteInput,
+	): Promise<ContentItem>;
+	/** Move an entry to Trash for a plugin; resolves `false` when there is no such entry. */
+	delete?(pluginId: string, collection: string, id: string): Promise<boolean>;
 }
 
 /**
@@ -1646,6 +1692,7 @@ export class PluginContextFactory {
 	private now: () => Date;
 	private emailPipeline?: EmailPipeline;
 	private commentModerate?: PluginContextFactoryOptions["commentModerate"];
+	private imagePlaceholders: boolean;
 	/**
 	 * Plugin IDs already warned about a missing media-write backend, so the
 	 * warning fires once per factory instead of on every hook/route context
@@ -1667,6 +1714,7 @@ export class PluginContextFactory {
 		this.now = options.now ?? (() => new Date());
 		this.emailPipeline = options.emailPipeline;
 		this.commentModerate = options.commentModerate;
+		this.imagePlaceholders = options.imagePlaceholders ?? true;
 	}
 
 	/**
@@ -1792,7 +1840,14 @@ export class PluginContextFactory {
 		}
 		if (capabilities.has("media:write")) {
 			if (this.getUploadUrl || this.storage) {
-				media = createMediaAccessWithWrite(db, this.getUploadUrl, this.storage);
+				const invalidateMedia = this.contentActions?.invalidateMedia?.bind(this.contentActions);
+				media = createMediaAccessWithWrite(
+					db,
+					this.getUploadUrl,
+					this.storage,
+					this.imagePlaceholders,
+					invalidateMedia && ((storageKey) => invalidateMedia(plugin.id, storageKey)),
+				);
 			} else {
 				if (!this.warnedMissingMediaBackend.has(plugin.id)) {
 					this.warnedMissingMediaBackend.add(plugin.id);

@@ -26,6 +26,7 @@ import type { ContentItem } from "../../database/repositories/types.js";
 import type { Database } from "../../database/types.js";
 import { validateIdentifier } from "../../database/validate.js";
 import { getI18nConfig, isI18nEnabled } from "../../i18n/config.js";
+import { getMediaCaption } from "../../media/caption.js";
 import { BlockTypeRegistry } from "../../schema/block-type-registry.js";
 import { SchemaRegistry } from "../../schema/registry.js";
 import type { FieldType } from "../../schema/types.js";
@@ -47,6 +48,7 @@ import type {
 	SeedBylineCredit,
 	SeedBlockType,
 } from "../../seed/types.js";
+import { classifySetting } from "../../transfer/format/settings.js";
 import { isMissingTableError } from "../../utils/db-errors.js";
 import { slugify } from "../../utils/slugify.js";
 
@@ -391,6 +393,7 @@ async function exportSettings(db: Kysely<Database>): Promise<SeedFile["settings"
 
 	const settings: Record<string, unknown> = {};
 	for (const [key, value] of allOptions) {
+		if (classifySetting(key) === "targetLocal") continue;
 		const settingKey = key.replace(SETTINGS_PREFIX, "");
 		settings[settingKey] = value;
 	}
@@ -526,6 +529,7 @@ async function exportTaxonomies(
 	// Taxonomy name -> seed-local id of the first def emitted for it. Every locale
 	// of a name is one taxonomy, whatever translation_group its rows carry.
 	const anchorByName = new Map<string, string>();
+	const termAnchorByGroup = new Map<string, string>();
 
 	for (const def of defs) {
 		const defSeedId =
@@ -538,9 +542,6 @@ async function exportTaxonomies(
 		// `parentId` stores the parent's translation_group, not a row id.
 		const groupToSlug = new Map<string, string>();
 		for (const term of terms) groupToSlug.set(term.translationGroup ?? term.id, term.slug);
-
-		// translation_group -> seed id of the anchor term.
-		const termGroupToSeedId = new Map<string, string>();
 
 		const seedTerms: SeedTaxonomyTerm[] = [];
 		for (const term of terms) {
@@ -561,9 +562,10 @@ async function exportTaxonomies(
 			if (i18nEnabled && term.locale) {
 				seedTerm.locale = term.locale;
 				if (term.translationGroup) {
-					const anchor = termGroupToSeedId.get(term.translationGroup);
+					const key = `${def.name}\u0000${term.translationGroup}`;
+					const anchor = termAnchorByGroup.get(key);
 					if (anchor) seedTerm.translationOf = anchor;
-					else termGroupToSeedId.set(term.translationGroup, termSeedId);
+					else termAnchorByGroup.set(key, termSeedId);
 				}
 			}
 
@@ -1042,9 +1044,10 @@ function referenceTargets(
  * `$ref` into a collection further down resolves to nothing and is stored
  * verbatim.
  *
- * Depth-first, with the caller's order as the tie-break so an export without
- * references keeps the collection order it had. A cycle has no valid order;
- * the collections on it stay where they were rather than failing the export.
+ * Depth-first post-order, with the caller's order as the tie-break so an
+ * export without references keeps the collection order it had. A cycle has no
+ * valid order; the algorithm still terminates and emits a deterministic order
+ * rather than failing the export.
  */
 function orderByReferenceTargets(slugs: string[], targets: Map<string, Set<string>>): string[] {
 	const exported = new Set(slugs);
@@ -1074,7 +1077,7 @@ interface MediaInfo {
 	url: string;
 	filename: string;
 	alt?: string;
-	caption?: string;
+	caption?: string | null;
 }
 
 interface ExportedContent {
@@ -1116,7 +1119,7 @@ async function exportContent(
 					url: `${mediaUrlPrefix}${media.storageKey}`,
 					filename: media.filename,
 					alt: media.alt || undefined,
-					caption: media.caption || undefined,
+					caption: typeof media.caption === "string" ? media.caption : null,
 				});
 			}
 			cursor = result.nextCursor;
@@ -1372,7 +1375,7 @@ function toSeedMedia(
 	mediaCounter: { count: number },
 ): unknown {
 	if (!value || typeof value !== "object") return value;
-	const mediaValue = value as { id?: unknown; alt?: unknown };
+	const mediaValue = value as { id?: unknown; alt?: unknown; caption?: unknown; meta?: unknown };
 	const mediaInfo = typeof mediaValue.id === "string" ? mediaMap.get(mediaValue.id) : undefined;
 	if (!mediaInfo) return value;
 
@@ -1382,9 +1385,53 @@ function toSeedMedia(
 			url: mediaInfo.url,
 			filename: mediaInfo.filename,
 			alt: (typeof mediaValue.alt === "string" && mediaValue.alt) || mediaInfo.alt,
-			caption: mediaInfo.caption,
+			caption: getMediaCaption(mediaValue) ?? mediaInfo.caption,
+			libraryCaption: mediaInfo.caption ?? null,
 		},
 	};
+}
+
+function exportNestedMedia(
+	value: unknown,
+	mediaMap: Map<string, MediaInfo>,
+	mediaCounter: { count: number },
+	isGalleryImage = false,
+): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => exportNestedMedia(item, mediaMap, mediaCounter));
+	}
+	if (!value || typeof value !== "object") return value;
+
+	const record = value as Record<string, unknown>;
+	if (
+		typeof record.provider === "string" &&
+		typeof record.id === "string" &&
+		mediaMap.has(record.id)
+	) {
+		return toSeedMedia(record, mediaMap, mediaCounter);
+	}
+
+	const result: Record<string, unknown> = {};
+	for (const [key, nested] of Object.entries(record)) {
+		result[key] =
+			record._type === "gallery" && key === "images" && Array.isArray(nested)
+				? nested.map((image) => exportNestedMedia(image, mediaMap, mediaCounter, true))
+				: exportNestedMedia(nested, mediaMap, mediaCounter);
+	}
+	const asset = result.asset;
+	// Only image assets have their reference shape restored by the seed importer.
+	if (
+		(record._type === "image" || isGalleryImage) &&
+		asset &&
+		typeof asset === "object" &&
+		"_ref" in asset &&
+		typeof asset._ref === "string"
+	) {
+		result.asset = mediaMap.has(asset._ref)
+			? toSeedMedia({ id: asset._ref }, mediaMap, mediaCounter)
+			: asset;
+	}
+	return result;
 }
 
 /** Slugs of a repeater field's `image` sub-fields. */
@@ -1436,7 +1483,7 @@ function processDataForExport(
 				for (const [subKey, subValue] of Object.entries(row)) {
 					exportedRow[subKey] = imageSubFields.has(subKey)
 						? toSeedMedia(subValue, mediaMap, mediaCounter)
-						: subValue;
+						: exportNestedMedia(subValue, mediaMap, mediaCounter);
 				}
 				return exportedRow;
 			});
@@ -1446,7 +1493,7 @@ function processDataForExport(
 			// against nothing on apply.
 			continue;
 		} else {
-			result[key] = value;
+			result[key] = exportNestedMedia(value, mediaMap, mediaCounter);
 		}
 	}
 

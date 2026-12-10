@@ -7,6 +7,7 @@ import { userEvent } from "vitest/browser";
 import {
 	LinkDestinationInput,
 	looksLikeUrl,
+	normalizeLinkHref,
 	type LinkDestinationInputProps,
 } from "../../src/components/editor/LinkDestinationInput";
 import {
@@ -14,7 +15,8 @@ import {
 	type PortableTextEditorProps,
 } from "../../src/components/PortableTextEditor";
 import type { AdminManifest, ContentItem } from "../../src/lib/api";
-import { apiFetch, fetchContent, fetchManifest } from "../../src/lib/api";
+import { fetchContent, fetchManifest } from "../../src/lib/api";
+import { apiFetch } from "../../src/lib/api/client";
 import { render } from "../utils/render.tsx";
 
 // ---------------------------------------------------------------------------
@@ -25,11 +27,15 @@ vi.mock("../../src/lib/api", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../src/lib/api")>();
 	return {
 		...actual,
-		apiFetch: vi.fn(),
 		fetchManifest: vi.fn(),
 		fetchContent: vi.fn(),
 	};
 });
+
+vi.mock("../../src/lib/api/client", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../src/lib/api/client")>()),
+	apiFetch: vi.fn(),
+}));
 
 vi.mock("../../src/components/MediaPickerModal", () => ({
 	MediaPickerModal: () => null,
@@ -111,8 +117,7 @@ function makeManifest(
 
 function mockSearchResponses(published: SearchItem[], drafts: SearchItem[] = []) {
 	vi.mocked(apiFetch).mockImplementation((input) => {
-		const target =
-			typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		const target = String(input);
 		const url = new URL(target, "http://localhost");
 		const items = url.searchParams.get("status") === "draft" ? drafts : published;
 		return Promise.resolve(
@@ -191,6 +196,35 @@ describe("looksLikeUrl", () => {
 	it("treats plain text as a search query", () => {
 		for (const text of ["hello", "hello world", "emdash 0.38 release", "St. Gallen news"]) {
 			expect(looksLikeUrl(text), text).toBe(false);
+		}
+	});
+});
+
+describe("normalizeLinkHref", () => {
+	it("gives bare domains and hosts https and bare emails mailto", () => {
+		expect(normalizeLinkHref(" example.com/docs ")).toBe("https://example.com/docs");
+		expect(normalizeLinkHref("localhost:3000/x")).toBe("https://localhost:3000/x");
+		expect(normalizeLinkHref("127.0.0.1:8787")).toBe("https://127.0.0.1:8787");
+		expect(normalizeLinkHref("hi@example.com")).toBe("mailto:hi@example.com");
+	});
+
+	it("leaves links that already say where they go", () => {
+		for (const href of [
+			"https://example.com",
+			"tel:5551234",
+			"sms:12345",
+			"mailto:hi@example.com",
+			"/blog/hello",
+			"#section",
+			"?page=2",
+		]) {
+			expect(normalizeLinkHref(href), href).toBe(href);
+		}
+	});
+
+	it("leaves relative paths as typed", () => {
+		for (const href of ["../about.html", "./guide.pdf", "docs/guide.pdf", "files/report.v2.pdf"]) {
+			expect(normalizeLinkHref(href), href).toBe(href);
 		}
 	});
 });
@@ -304,6 +338,23 @@ describe("LinkDestinationInput", () => {
 		await vi.waitFor(() => expect(onPick).toHaveBeenCalledWith("/posts/hello-world"));
 	});
 
+	it("puts the site base in front of a picked entry's URL", async () => {
+		vi.mocked(fetchManifest).mockResolvedValue({
+			...makeManifest({ posts: { label: "Posts", urlPattern: "/posts/{slug}" } }),
+			basePath: "/site",
+		});
+		mockSearchResponses([helloPost]);
+		const onPick = vi.fn();
+		const screen = await render(<Harness onPick={onPick} />);
+
+		await typeQuery(screen, "hello");
+		const option = screen.getByRole("option", { name: /Hello World/ });
+		await expect.element(option).toBeVisible();
+		(option.element() as HTMLElement).click();
+
+		await vi.waitFor(() => expect(onPick).toHaveBeenCalledWith("/site/posts/hello-world"));
+	});
+
 	it("prefixes non-default locales when i18n is configured", async () => {
 		vi.mocked(fetchManifest).mockResolvedValue(
 			makeManifest(
@@ -401,6 +452,54 @@ describe("LinkDestinationInput", () => {
 
 		await expect.element(screen.getByText(/Search failed/)).toBeVisible();
 		expect(screen.getByRole("option").elements()).toHaveLength(0);
+	});
+
+	it("shows a neutral unavailable state without retrying capability failures", async () => {
+		vi.mocked(apiFetch).mockImplementation(
+			async () =>
+				new Response(
+					JSON.stringify({ error: { code: "SEARCH_UNAVAILABLE", message: "Unavailable" } }),
+					{
+						status: 503,
+						headers: { "Content-Type": "application/json" },
+					},
+				),
+		);
+		const screen = await render(<Harness />);
+
+		await typeQuery(screen, "hello");
+
+		await expect
+			.element(screen.getByText("Content search is unavailable. Paste a URL instead."))
+			.toBeVisible();
+		expect(screen.getByText("No matching content found.").elements()).toHaveLength(0);
+		await vi.waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(2));
+		await new Promise((resolve) => setTimeout(resolve, 1100));
+		expect(apiFetch).toHaveBeenCalledTimes(2);
+	});
+
+	it("still submits a pasted URL after content search is unavailable", async () => {
+		vi.mocked(apiFetch).mockImplementation(
+			async () =>
+				new Response(
+					JSON.stringify({ error: { code: "SEARCH_UNAVAILABLE", message: "Unavailable" } }),
+					{
+						status: 503,
+						headers: { "Content-Type": "application/json" },
+					},
+				),
+		);
+		const onSubmit = vi.fn();
+		const screen = await render(<Harness onSubmit={onSubmit} />);
+
+		await typeQuery(screen, "hello");
+		await expect
+			.element(screen.getByText("Content search is unavailable. Paste a URL instead."))
+			.toBeVisible();
+		await typeQuery(screen, "https://example.com");
+		await userEvent.keyboard("{Enter}");
+
+		await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
 	});
 
 	it("deduplicates the draft bucket and marks drafts", async () => {
@@ -557,7 +656,7 @@ describe("link destination input in the editor", () => {
 		const { screen, editor, pm } = await renderEditor();
 		await focusAndSelectAll(editor, pm);
 
-		screen.getByRole("button", { name: "Insert Link" }).element().click();
+		screen.getByRole("button", { name: "Add link" }).element().click();
 
 		await typeQuery(screen, "hello");
 		const option = screen.getByRole("option", { name: /Hello World/ });
@@ -641,7 +740,7 @@ describe("link destination input in the editor", () => {
 		const { screen, editor, pm } = await renderEditor();
 		await focusAndSelectAll(editor, pm);
 
-		screen.getByRole("button", { name: "Insert Link" }).element().click();
+		screen.getByRole("button", { name: "Add link" }).element().click();
 		await typeQuery(screen, "https://example.com");
 		screen.getByRole("button", { name: "Apply" }).element().click();
 

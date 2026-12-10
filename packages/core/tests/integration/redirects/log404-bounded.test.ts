@@ -11,6 +11,8 @@
  *     are evicted to make room for new paths.
  *   - Truncates referrer / user_agent to bounded lengths so a malicious client
  *     can't blow up storage by sending huge headers.
+ *   - Skips a path longer than NOT_FOUND_PATH_MAX_LENGTH, which would otherwise
+ *     be stored at any length, in the row and again in the unique index.
  */
 
 import { Kysely, SqliteDialect } from "kysely";
@@ -19,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runMigrations } from "../../../src/database/migrations/runner.js";
 import {
 	MAX_404_LOG_ROWS,
+	NOT_FOUND_PATH_MAX_LENGTH,
 	REFERRER_MAX_LENGTH,
 	RedirectRepository,
 	USER_AGENT_MAX_LENGTH,
@@ -253,6 +256,16 @@ describe("RedirectRepository.log404 — bounded logging", () => {
 		expect(row.user_agent!.length).toBe(USER_AGENT_MAX_LENGTH);
 	});
 
+	it("does not record a path longer than the limit", async () => {
+		const longest = "/" + "a".repeat(NOT_FOUND_PATH_MAX_LENGTH - 1);
+		await repo.log404({ path: longest });
+		await repo.log404({ path: `${longest}a` });
+
+		const rows = await db.selectFrom("_emdash_404_log").select("path").execute();
+
+		expect(rows.map((row) => row.path)).toEqual([longest]);
+	});
+
 	it("preserves null referrer / user_agent without coercing to empty string", async () => {
 		await repo.log404({ path: "/missing", referrer: null, userAgent: null });
 
@@ -296,6 +309,62 @@ describe("RedirectRepository.log404 — bounded logging", () => {
 			expect(countAfterUpdate).toBe(0);
 		} finally {
 			toISOString.mockRestore();
+			await loggedDb.destroy();
+		}
+	});
+
+	it("does not run the expensive DELETE when the table is under capacity", async () => {
+		// Regression: cleanup404Log() used to run the full ORDER BY / NOT IN
+		// DELETE unconditionally on every cron tick, even when the table was
+		// below the cap and had nothing to evict.
+		const captured: string[] = [];
+		const loggedDb = new Kysely<Database>({
+			dialect: new SqliteDialect({ database: openNodeSqliteDatabase(":memory:") }),
+			log(event) {
+				if (event.level === "query") {
+					captured.push(event.query.sql);
+				}
+			},
+		});
+		await runMigrations(loggedDb);
+		const loggedRepo = new RedirectRepository(loggedDb);
+
+		try {
+			const now = Date.now();
+			const target = MAX_404_LOG_ROWS - 1;
+			const batchSize = 500;
+			for (let start = 0; start < target; start += batchSize) {
+				const rows = [];
+				for (let i = start; i < Math.min(start + batchSize, target); i++) {
+					rows.push({
+						id: `under-${i.toString().padStart(6, "0")}`,
+						path: `/under-${i}`,
+						referrer: null,
+						user_agent: null,
+						ip: null,
+						hits: 1,
+						last_seen_at: new Date(now - i).toISOString(),
+						created_at: new Date(now - i).toISOString(),
+					});
+				}
+				await loggedDb.insertInto("_emdash_404_log").values(rows).execute();
+			}
+
+			captured.length = 0;
+			const deleted = await loggedRepo.cleanup404Log();
+			expect(deleted).toBe(0);
+
+			const countAfter = await loggedDb
+				.selectFrom("_emdash_404_log")
+				.select((eb) => eb.fn.countAll<number>().as("c"))
+				.executeTakeFirstOrThrow();
+			expect(Number(countAfter.c)).toBe(target);
+
+			const cleanupDeletes = captured.filter((sql) =>
+				/delete\s+from\s+["]?_emdash_404_log["]?/i.test(sql),
+			);
+			expect(cleanupDeletes).toHaveLength(0);
+		} finally {
 			await loggedDb.destroy();
 		}
 	});

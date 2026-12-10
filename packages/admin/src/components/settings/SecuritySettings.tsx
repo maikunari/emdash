@@ -11,16 +11,25 @@ import { Plus } from "@phosphor-icons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
+import { apiPath } from "../../api-path.js";
 import { deletePasskey, fetchManifest, fetchPasskeys, renamePasskey } from "../../lib/api";
 import { PasskeyRegistration } from "../auth/PasskeyRegistration.js";
 import { PasskeyList } from "./PasskeyList.js";
 import { SettingRow, SettingsFrame, SettingsSection } from "./SettingsLayout.js";
 
-export function SecuritySettings() {
+const PASSKEY_REGISTER_OPTIONS_PATH = apiPath`/_emdash/api/auth/passkey/register/options`;
+const PASSKEY_REGISTER_VERIFY_PATH = apiPath`/_emdash/api/auth/passkey/register/verify`;
+
+interface SecuritySettingsProps {
+	/** Open the add-passkey form, e.g. after signing in at a new address. */
+	addPasskey?: boolean;
+}
+
+export function SecuritySettings({ addPasskey = false }: SecuritySettingsProps) {
 	const { t } = useLingui();
 	const queryClient = useQueryClient();
 	const toastManager = useKumoToastManager();
-	const [isAdding, setIsAdding] = React.useState(false);
+	const [isAdding, setIsAdding] = React.useState(addPasskey);
 
 	const { data: manifest, isLoading: manifestLoading } = useQuery({
 		queryKey: ["manifest"],
@@ -161,14 +170,20 @@ export function SecuritySettings() {
 					<SettingRow>
 						{isAdding ? (
 							<div className="grid gap-4">
+								{addPasskey && (
+									<Banner
+										title={t`Add a passkey for ${window.location.host}`}
+										description={t`Passkeys only work at the address where they were created. Add one here so you can sign in at this address next time.`}
+									/>
+								)}
 								<div className="flex justify-end">
 									<Button variant="ghost" size="sm" onClick={() => setIsAdding(false)}>
 										{t`Cancel`}
 									</Button>
 								</div>
 								<PasskeyRegistration
-									optionsEndpoint="/_emdash/api/auth/passkey/register/options"
-									verifyEndpoint="/_emdash/api/auth/passkey/register/verify"
+									optionsEndpoint={PASSKEY_REGISTER_OPTIONS_PATH}
+									verifyEndpoint={PASSKEY_REGISTER_VERIFY_PATH}
 									onSuccess={handleAddSuccess}
 									onError={(registrationError) =>
 										toastManager.add({

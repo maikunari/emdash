@@ -61,6 +61,23 @@ const EDITOR = { id: "u1", role: 30 };
 const HIDDEN_EDIT_TOOLBAR = /<div id="emdash-toolbar" data-edit-mode="true"[^>]* hidden>/;
 
 describe("toolbar: server (default)", () => {
+	it.each([
+		{ base: "/", pathname: "/_emdash/admin" },
+		{ base: "/cms/", pathname: "/cms/_emdash/admin" },
+	])("leaves $pathname to the admin", async ({ base, pathname }) => {
+		vi.stubEnv("BASE_URL", base);
+		const onRequest = await loadMiddleware(undefined);
+
+		const res = await onRequest(
+			buildContext({ pathname, user: EDITOR, editCookie: true }),
+			async () => htmlResponse(),
+		);
+
+		vi.unstubAllEnvs();
+		expect(await res.text()).not.toContain("emdash-toolbar");
+		expect(res.headers.get("Cache-Control")).toBeNull();
+	});
+
 	it("injects the toolbar for editors and leaves anonymous HTML untouched", async () => {
 		const onRequest = await loadMiddleware(undefined);
 
@@ -151,6 +168,53 @@ describe("toolbar: client", () => {
 		expect(html).toContain("emdash-toolbar-bootstrap");
 		expect(html).not.toContain('id="emdash-toolbar"');
 	});
+});
+
+describe("toolbar placement", () => {
+	// Astro escapes only `&` and `"` in attribute values, so this alt text
+	// reaches the page as written.
+	const alt = "</body><img src=x onerror=alert(1)>";
+	const content = `<!doctype html><html><head><title>Post</title></head><body><img src="/photo.jpg" alt="${alt}"><p>Post</p>`;
+	// A script the page renders after its layout ends up after `</html>`.
+	const end = "</body></html><script>1</script>";
+
+	it.each([
+		{ toolbar: "server", user: EDITOR, marker: 'id="emdash-toolbar"' },
+		{ toolbar: "client", user: null, marker: "emdash-toolbar-bootstrap" },
+	])(
+		"$toolbar mode injects before the page's closing body tag, not into an attribute",
+		async ({ toolbar, user, marker }) => {
+			const onRequest = await loadMiddleware(toolbar);
+
+			const res = await onRequest(
+				buildContext({ user }),
+				async () => new Response(content + end, { headers: { "content-type": "text/html" } }),
+			);
+
+			const html = await res.text();
+			expect(html.slice(0, content.length)).toBe(content);
+			expect(html.slice(content.length)).toContain(marker);
+			expect(html.endsWith(end)).toBe(true);
+		},
+	);
+
+	it.each([
+		{ toolbar: "server", user: EDITOR },
+		{ toolbar: "client", user: null },
+	])(
+		"$toolbar mode leaves an HTML fragment, such as a server island, untouched",
+		async ({ toolbar, user }) => {
+			const onRequest = await loadMiddleware(toolbar);
+			const island = `<img src="/photo.jpg" alt="${alt}"><p>Island</p>`;
+
+			const res = await onRequest(
+				buildContext({ user }),
+				async () => new Response(island, { headers: { "content-type": "text/html" } }),
+			);
+
+			expect(await res.text()).toBe(island);
+		},
+	);
 });
 
 describe("toolbar bootstrap script", () => {
@@ -293,7 +357,7 @@ describe("toolbar: false", () => {
 		const res = await onRequest(context, async () => htmlResponse());
 
 		expect(await res.text()).not.toContain("emdash-toolbar");
-		expect(res.headers.get("Cache-Control")).toBeNull();
+		expect(res.headers.get("Cache-Control")).toBe("private, no-store");
 	});
 });
 
@@ -349,5 +413,108 @@ describe("toolbar: rewritten pages", () => {
 		const res = await onRequest(context, rewriteTo404(onRequest, context));
 
 		expect((await res.text()).match(/<!-- EmDash Toolbar Bootstrap -->/g)).toHaveLength(1);
+	});
+});
+
+describe("toolbar label module loading", () => {
+	it("defers loading @emdash-cms/admin/locales/server until the toolbar is actually injected", async () => {
+		let serverLocalesLoaded = false;
+		const loadLabels = vi.fn(async () => ({
+			publish: "Publish",
+			publishing: "Publishing...",
+			sessionExpired: "Session expired",
+			refreshPage: "Refresh",
+			publishFailed: "Publish failed",
+			editMode: "Edit",
+			openInAdmin: "Open in admin",
+			hideToolbar: "Hide",
+			draft: "Draft",
+			published: "Published",
+			unpublishedChanges: "Unpublished changes",
+			unsaved: "Unsaved",
+			saving: "Saving...",
+			saved: "Saved",
+			saveFailed: "Save failed",
+		}));
+		vi.resetModules();
+		vi.doMock("astro:middleware", () => ({
+			defineMiddleware: (handler: unknown) => handler,
+		}));
+		vi.doMock("virtual:emdash/config", () => ({ default: { toolbar: "server" } }));
+		vi.doMock("@emdash-cms/admin/locales/server", () => {
+			serverLocalesLoaded = true;
+			return { loadVisualEditingToolbarLabels: loadLabels };
+		});
+
+		try {
+			const mod = await import("../../../src/astro/middleware/request-context.js");
+			// eslint-disable-next-line typescript/no-unsafe-type-assertion -- test harness casts the middleware to a plain function
+			const onRequest = mod.default as unknown as Middleware;
+
+			expect(serverLocalesLoaded).toBe(false);
+
+			const anonRes = await onRequest(buildContext({}), async () => htmlResponse());
+			expect(await anonRes.text()).not.toContain("emdash-toolbar");
+			expect(serverLocalesLoaded).toBe(false);
+
+			const jsonBody = JSON.stringify({ ok: true });
+			const jsonRes = await onRequest(
+				buildContext({ user: EDITOR }),
+				async () =>
+					new Response(jsonBody, {
+						headers: { "content-type": "application/json" },
+					}),
+			);
+			expect(await jsonRes.text()).toBe(jsonBody);
+			expect(serverLocalesLoaded).toBe(false);
+
+			const fragmentHtml = "<div>fragment without body</div>";
+			const fragmentRes = await onRequest(
+				buildContext({ user: EDITOR }),
+				async () =>
+					new Response(fragmentHtml, {
+						headers: { "content-type": "text/html" },
+					}),
+			);
+			expect(await fragmentRes.text()).toBe(fragmentHtml);
+			expect(serverLocalesLoaded).toBe(false);
+
+			const alreadyMarkedHtml =
+				'<!doctype html><html><body><div id="emdash-toolbar"></div></body></html>';
+			const markedCacheSet = vi.fn();
+			const markedCtx = buildContext({ user: EDITOR });
+			markedCtx.cache = { set: markedCacheSet };
+			const markedRes = await onRequest(
+				markedCtx,
+				async () =>
+					new Response(alreadyMarkedHtml, {
+						headers: { "content-type": "text/html" },
+					}),
+			);
+			expect(await markedRes.text()).toBe(alreadyMarkedHtml);
+			expect(markedRes.headers.get("Cache-Control")).toBe("private, no-store");
+			expect(markedCacheSet).toHaveBeenCalledWith(false);
+			expect(serverLocalesLoaded).toBe(false);
+			expect(loadLabels).not.toHaveBeenCalled();
+
+			const editorRes = await onRequest(buildContext({ user: EDITOR }), async () => htmlResponse());
+			expect(await editorRes.text()).toContain('id="emdash-toolbar"');
+			expect(serverLocalesLoaded).toBe(true);
+			expect(loadLabels).toHaveBeenCalledTimes(1);
+
+			// A second pass over an already-marked response (e.g. rewrite to /404)
+			// still skips label loading even after the module has been imported.
+			const secondMarkedRes = await onRequest(
+				buildContext({ user: EDITOR }),
+				async () =>
+					new Response(alreadyMarkedHtml, {
+						headers: { "content-type": "text/html" },
+					}),
+			);
+			expect(await secondMarkedRes.text()).toBe(alreadyMarkedHtml);
+			expect(loadLabels).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.doUnmock("@emdash-cms/admin/locales/server");
+		}
 	});
 });

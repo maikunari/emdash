@@ -1,7 +1,7 @@
 import { Toasty } from "@cloudflare/kumo";
 import { i18n } from "@lingui/core";
 import { I18nProvider } from "@lingui/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { fireEvent } from "@testing-library/react";
 import * as React from "react";
@@ -66,6 +66,7 @@ interface RecordedRequest {
 }
 
 interface MockServerOptions {
+	manifest?: AdminManifest;
 	initialBylines?: ContentItem["bylines"];
 	initialScheduledAt?: string;
 	omitScheduleChangeRevision?: boolean;
@@ -112,7 +113,7 @@ function createMockServer(options: MockServerOptions = {}) {
 		requests.push(request);
 
 		if (method === "GET" && url === "/_emdash/api/manifest") {
-			return jsonResponse({ data: MANIFEST });
+			return jsonResponse({ data: options.manifest ?? MANIFEST });
 		}
 		if (method === "GET" && url === "/_emdash/api/auth/me") {
 			return jsonResponse({ data: { id: "user_1", role: 40 } });
@@ -167,6 +168,9 @@ function createMockServer(options: MockServerOptions = {}) {
 					scheduledAt: currentScheduledAt,
 				}),
 			);
+		}
+		if (method === "POST" && url === "/_emdash/api/content/posts/post_1/preview-url") {
+			return jsonResponse({ data: { url: "https://example.com/preview", expiresAt: 0 } });
 		}
 		if (method === "POST" && url.startsWith("/_emdash/api/content/posts/post_1/publish")) {
 			const index = publishCount++;
@@ -299,6 +303,21 @@ function contentMutations(requests: RecordedRequest[]) {
 	);
 }
 
+/**
+ * Advances fake time until the assertion passes. A save or publish settles in a
+ * render that fake timers don't drive, so on a slow machine the autosave
+ * debounce can start after a single fixed advance has already run.
+ */
+async function advanceUntil(assertion: () => void) {
+	await vi.waitFor(
+		async () => {
+			await vi.advanceTimersByTimeAsync(500);
+			assertion();
+		},
+		{ timeout: 5000 },
+	);
+}
+
 function deferredResponse() {
 	let resolve!: (response: Response) => void;
 	const promise = new Promise<Response>((next) => {
@@ -338,6 +357,169 @@ describe("ContentEditPage publish and autosave ordering", () => {
 
 		await vi.advanceTimersByTimeAsync(2500);
 		expect(contentMutations(server.requests)).toHaveLength(2);
+	});
+
+	it("publishes without sending a redundant PUT when there are no pending edits", async () => {
+		server = createMockServer();
+		const screen = await renderEditPage();
+
+		await publishNow(screen);
+		await vi.advanceTimersByTimeAsync(0);
+
+		const mutations = contentMutations(server.requests);
+		expect(mutations.map(({ method }) => method)).toEqual(["POST"]);
+		expect(mutations[0]?.body).toEqual({ _rev: "rev-initial" });
+	});
+
+	it("flushes a clean-looking value before publish after an older autosave", async () => {
+		const autosave = deferredResponse();
+		server = createMockServer({
+			onPut: (request, index) =>
+				index === 0
+					? autosave.promise
+					: contentResponse(
+							makeItem({
+								_rev: "rev-corrective",
+								data: request.body?.data as Record<string, unknown>,
+							}),
+						),
+		});
+		const screen = await renderEditPage();
+		const title = screen.getByRole("textbox", { name: "Title" });
+
+		await title.fill("Autosave title");
+		await vi.advanceTimersByTimeAsync(2000);
+		await title.fill("Draft title");
+		(await getPublishAction(screen)).element().click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(contentMutations(server.requests).map(({ method }) => method)).toEqual(["PUT"]);
+
+		autosave.resolve(
+			contentResponse(
+				makeItem({
+					_rev: "rev-autosave",
+					data: { title: "Autosave title", website: "" },
+				}),
+			),
+		);
+		await vi.waitFor(() => {
+			expect(contentMutations(server!.requests).map(({ method }) => method)).toEqual([
+				"PUT",
+				"PUT",
+				"POST",
+			]);
+		});
+		const mutations = contentMutations(server.requests);
+		expect(mutations[1]?.body).toMatchObject({
+			data: { title: "Draft title" },
+			_rev: "rev-autosave",
+		});
+		expect(mutations[2]?.body).toEqual({ _rev: "rev-corrective" });
+	});
+
+	it.each([
+		["refreshes content-derived views after a successful publish", true],
+		["keeps views cached after a failed publish", false],
+	])("%s", async (_name, succeeds) => {
+		let generation = 1;
+		const publish = deferredResponse();
+		server = createMockServer({ onPublish: () => publish.promise });
+		let queryClient: ReturnType<typeof createTestQueryClient> | undefined;
+		const contentViews = [
+			["dashboard-stats"],
+			["content", "posts", { page: 1 }],
+			["content", "posts", "trash", { page: 1 }],
+			["calendar", { from: "2026-01-01", to: "2026-01-31" }],
+			["translations", "posts", "other-post"],
+			["content-picker", "posts", ""],
+			["link-content-search", "post"],
+			["command-palette-search", "post"],
+		] as const;
+		const usersKey = ["users", "sentinel"] as const;
+		const screen = await renderEditPage("Publish changes", (client) => {
+			queryClient = client;
+			for (const queryKey of contentViews) {
+				client.setQueryDefaults(queryKey, {
+					queryFn: async () => generation,
+					staleTime: Infinity,
+					gcTime: Infinity,
+				});
+				client.setQueryData(queryKey, 1);
+			}
+			client.setQueryDefaults(usersKey, {
+				queryFn: async () => generation,
+				staleTime: Infinity,
+				gcTime: Infinity,
+			});
+			client.setQueryData(usersKey, 1);
+		});
+
+		(await getPublishAction(screen)).element().click();
+		await vi.waitFor(() => {
+			expect(
+				server!.requests.filter(({ method, url }) => method === "POST" && url.includes("/publish")),
+			).toHaveLength(1);
+		});
+
+		// The publish flush saves first. Warm the views again so this tests the
+		// publish result independently of that successful save's invalidation.
+		for (const queryKey of contentViews) {
+			await queryClient!.fetchQuery({ queryKey });
+		}
+		generation = 2;
+		publish.resolve(
+			succeeds
+				? contentResponse(makeItem({ _rev: "rev-published", liveRevisionId: "revision-draft" }))
+				: errorResponse("CONTENT_PUBLISH_ERROR", "Publish failed", 500),
+		);
+		await expect
+			.element(
+				screen
+					.getByText(succeeds ? "Content is now live" : "Publish failed", { exact: true })
+					.first(),
+			)
+			.toBeVisible();
+
+		for (const queryKey of contentViews) {
+			const value = await queryClient!.fetchQuery({ queryKey });
+			expect(value, JSON.stringify(queryKey)).toBe(succeeds ? 2 : 1);
+		}
+		expect(await queryClient!.fetchQuery({ queryKey: usersKey })).toBe(1);
+	});
+
+	it("marks content views stale after autosave without refetching active translations", async () => {
+		server = createMockServer();
+		let queryClient: ReturnType<typeof createTestQueryClient> | undefined;
+		const translationsKey = ["translations", "posts", "other-post"];
+		const readTranslations = vi.fn(async () => 2);
+		const screen = await renderEditPage("Publish changes", (client) => {
+			queryClient = client;
+			client.setQueryDefaults(translationsKey, {
+				queryFn: readTranslations,
+				staleTime: Infinity,
+				gcTime: Infinity,
+			});
+			client.setQueryData(translationsKey, 1);
+		});
+		const observer = new QueryObserver(queryClient!, { queryKey: translationsKey });
+		const unsubscribe = observer.subscribe(() => {});
+		try {
+			await screen.getByRole("textbox", { name: "Title" }).fill("Autosaved title");
+			await advanceUntil(() => {
+				expect(
+					queryClient!.getQueryData<ContentItem>([
+						"content",
+						"posts",
+						"post_1",
+						{ locale: undefined },
+					])?.data.title,
+				).toBe("Autosaved title");
+			});
+			expect(readTranslations).not.toHaveBeenCalled();
+			expect(await queryClient!.fetchQuery({ queryKey: translationsKey })).toBe(2);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it("queues the publish flush behind an in-flight autosave", async () => {
@@ -416,13 +598,18 @@ describe("ContentEditPage publish and autosave ordering", () => {
 		expect(contentMutations(server.requests).map(({ method }) => method)).toEqual(["PUT", "POST"]);
 
 		await title.fill("After publish");
-		await vi.advanceTimersByTimeAsync(2000);
+		await advanceUntil(() =>
+			expect(contentMutations(server!.requests).map(({ method }) => method)).toEqual([
+				"PUT",
+				"POST",
+				"PUT",
+			]),
+		);
 		const mutations = contentMutations(server.requests);
-		expect(mutations.map(({ method }) => method)).toEqual(["PUT", "POST", "PUT"]);
 		expect(mutations[2]?.body).toMatchObject({ _rev: "rev-publish-1" });
 	});
 
-	it("keeps edits made after a coalesced publish click dirty", async () => {
+	it("keeps edits made while publishing dirty", async () => {
 		const save = deferredResponse();
 		server = createMockServer({
 			onPut: (request, index) => {
@@ -450,7 +637,9 @@ describe("ContentEditPage publish and autosave ordering", () => {
 		await publishNow(screen);
 		await vi.waitFor(() => expect(contentMutations(server!.requests)).toHaveLength(1));
 		await title.fill("Second edit");
-		await publishNow(screen);
+		await expect
+			.element(screen.getByRole("button", { name: "Publish changes", exact: true }))
+			.toBeDisabled();
 
 		save.resolve(
 			contentResponse(
@@ -463,8 +652,7 @@ describe("ContentEditPage publish and autosave ordering", () => {
 				"POST",
 			]),
 		);
-		await vi.advanceTimersByTimeAsync(2000);
-		await vi.waitFor(() => expect(contentMutations(server!.requests)).toHaveLength(3));
+		await advanceUntil(() => expect(contentMutations(server!.requests)).toHaveLength(3));
 
 		const mutations = contentMutations(server.requests);
 		expect(mutations[2]?.body).toMatchObject({
@@ -543,8 +731,7 @@ describe("ContentEditPage publish and autosave ordering", () => {
 		expect(server.requests.filter((request) => request.method === "PUT")).toHaveLength(1);
 
 		await screen.getByRole("textbox", { name: "Title" }).fill("After schedule");
-		await vi.advanceTimersByTimeAsync(2000);
-		await vi.waitFor(() => {
+		await advanceUntil(() => {
 			expect(server!.requests.filter((request) => request.method === "PUT")).toHaveLength(2);
 		});
 		const nextSave = server.requests.filter((request) => request.method === "PUT")[1];
@@ -562,7 +749,10 @@ describe("ContentEditPage publish and autosave ordering", () => {
 				])?.data,
 			).toMatchObject({ title: "After schedule" });
 		});
-		await expect.element(screen.getByRole("button", { name: "Saved", exact: true })).toBeDisabled();
+		await expect
+			.element(screen.getByRole("button", { name: "Save", exact: true }))
+			.not.toBeInTheDocument();
+		expect(screen.getByRole("button", { name: "Saved", exact: true }).query()).toBeNull();
 
 		const removeSchedule = screen.getByRole("button", { name: "Remove schedule" });
 		await expect.element(removeSchedule).toBeInTheDocument();
@@ -576,8 +766,7 @@ describe("ContentEditPage publish and autosave ordering", () => {
 		expect(server.requests.filter((request) => request.method === "PUT")).toHaveLength(2);
 
 		await screen.getByRole("textbox", { name: "Title" }).fill("After unschedule");
-		await vi.advanceTimersByTimeAsync(2000);
-		await vi.waitFor(() => {
+		await advanceUntil(() => {
 			expect(server!.requests.filter((request) => request.method === "PUT")).toHaveLength(3);
 		});
 		const saveAfterUnschedule = server.requests.filter((request) => request.method === "PUT")[2];
@@ -842,12 +1031,15 @@ describe("ContentEditPage publish and autosave ordering", () => {
 			dialog.getByRole("button", { name: "Schedule changes", exact: true }).element(),
 		);
 		await vi.waitFor(() => {
-			expect(server!.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+			expect(
+				server!.requests.filter(
+					(request) => request.method === "POST" && request.url.includes("/schedule"),
+				),
+			).toHaveLength(1);
 		});
 
 		await title.fill("After schedule");
-		await vi.advanceTimersByTimeAsync(2000);
-		await vi.waitFor(() => {
+		await advanceUntil(() => {
 			expect(server!.requests.filter((request) => request.method === "PUT")).toHaveLength(2);
 		});
 		const saveAfterSchedule = server.requests.filter((request) => request.method === "PUT")[1];
@@ -855,6 +1047,35 @@ describe("ContentEditPage publish and autosave ordering", () => {
 			data: { title: "After schedule" },
 			_rev: "rev-schedule-1",
 		});
+	});
+
+	it("Preview loads its tab only once the autosave it sends has saved", async () => {
+		const posts = MANIFEST.collections.posts!;
+		const autosave = deferredResponse();
+		server = createMockServer({
+			manifest: {
+				...MANIFEST,
+				collections: { posts: { ...posts, supports: [...posts.supports, "preview"] } },
+			},
+			onPut: () => autosave.promise,
+		});
+		const tab = { location: { href: "about:blank" }, opener: window, focus: vi.fn() };
+		const open = vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
+		try {
+			const screen = await renderEditPage();
+			await screen.getByRole("textbox", { name: "Title" }).fill("Typed just now");
+			await screen.getByRole("button", { name: "Preview" }).click();
+
+			await vi.waitFor(() => expect(contentMutations(server!.requests)).toHaveLength(1));
+			expect(open).toHaveBeenCalledExactlyOnceWith("", "emdash-preview-posts-post_1");
+			await vi.advanceTimersByTimeAsync(100);
+			expect(tab.location.href).toBe("about:blank");
+
+			autosave.resolve(contentResponse(makeItem({ _rev: "rev-autosave" })));
+			await vi.waitFor(() => expect(tab.location.href).toBe("https://example.com/preview"));
+		} finally {
+			open.mockRestore();
+		}
 	});
 });
 
@@ -1050,6 +1271,10 @@ describe("ContentEditPage actions during a save conflict", () => {
 		autosave.resolve(new Response());
 		await vi.advanceTimersByTimeAsync(1000);
 
+		// Waiting for the conflict also keeps the refused publish from leaking into the next test.
+		await expect
+			.element(screen.getByRole("button", { name: "Save anyway", exact: true }))
+			.toBeVisible();
 		expect(publishRequests()).toEqual([]);
 		expect(server.entry.data).toMatchObject({ title: "Other writer" });
 	});

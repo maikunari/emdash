@@ -2,6 +2,7 @@
  * Magic link authentication
  */
 
+import { markEmailVerified } from "../email-verified.js";
 import { escapeHtml, localeDir } from "../invite.js";
 import { generateTokenWithHash, hashToken } from "../tokens.js";
 import type { AuthAdapter, User, EmailMessage } from "../types.js";
@@ -41,6 +42,11 @@ export interface MagicLinkConfig {
 	emailStrings?: MagicLinkEmailStrings;
 	/** Optional BCP 47 locale of the copy; sets lang/dir on the email HTML for RTL. */
 	emailLocale?: string;
+	/**
+	 * Wait 100-250 ms before resolving when nothing is sent. Defaults to true.
+	 * Set to false when the call runs after the response has been sent.
+	 */
+	delayWhenUnsent?: boolean;
 }
 
 /**
@@ -71,35 +77,70 @@ export async function sendMagicLink(
 	const user = await adapter.getUserByEmail(email);
 	if (!user) {
 		// Don't reveal whether user exists - add delay to match successful path timing
-		await timingDelay();
+		if (config.delayWhenUnsent !== false) await timingDelay();
 		return;
 	}
 
-	// Generate token
-	const { token, hash } = generateTokenWithHash();
-
-	// Store token hash
-	await adapter.createToken({
-		hash,
-		userId: user.id,
-		email: user.email,
-		type,
-		expiresAt: new Date(Date.now() + TOKEN_EXPIRY_MS),
-	});
-
-	// Build magic link URL
-	const url = new URL("/_emdash/api/auth/magic-link/verify", config.baseUrl);
-	url.searchParams.set("token", token);
+	const url = await issueMagicLinkUrl(adapter, user.id, user.email, config.baseUrl, { type });
 
 	// Send email
 	const message = buildMagicLinkEmail(
-		url.toString(),
+		url,
 		user.email,
 		config.siteName,
 		config.emailStrings,
 		config.emailLocale,
 	);
 	await config.email(message);
+}
+
+export interface MagicLinkUrlOptions {
+	type?: "magic_link" | "recovery";
+	/** Defaults to 15 minutes. */
+	expiresInMs?: number;
+	/** Admin path to open after sign-in. */
+	redirect?: string;
+}
+
+/**
+ * Create a single-use sign-in link for `user` on `baseUrl`. The link opens
+ * the same confirmation page as an emailed sign-in link. Because the link is
+ * not delivered by email, using it does not verify the user's address.
+ */
+export async function createMagicLinkUrl(
+	adapter: AuthAdapter,
+	user: Pick<User, "id" | "email">,
+	baseUrl: string,
+	options: MagicLinkUrlOptions = {},
+): Promise<string> {
+	return issueMagicLinkUrl(adapter, user.id, null, baseUrl, options);
+}
+
+/**
+ * `deliveredTo` is the address the link is emailed to, or null when it is
+ * handed over some other way. Verifying a link that was emailed to the
+ * user's current address marks that address verified.
+ */
+async function issueMagicLinkUrl(
+	adapter: AuthAdapter,
+	userId: string,
+	deliveredTo: string | null,
+	baseUrl: string,
+	options: MagicLinkUrlOptions,
+): Promise<string> {
+	const { token, hash } = generateTokenWithHash();
+	await adapter.createToken({
+		hash,
+		userId,
+		email: deliveredTo,
+		type: options.type ?? "magic_link",
+		expiresAt: new Date(Date.now() + (options.expiresInMs ?? TOKEN_EXPIRY_MS)),
+	});
+
+	const url = new URL("/_emdash/api/auth/magic-link/verify", baseUrl);
+	url.searchParams.set("token", token);
+	if (options.redirect) url.searchParams.set("redirect", options.redirect);
+	return url.toString();
 }
 
 /** English fallback copy for the sign-in email. */
@@ -180,7 +221,7 @@ export async function verifyMagicLink(adapter: AuthAdapter, token: string): Prom
 		throw new MagicLinkError("user_not_found", "User not found");
 	}
 
-	return user;
+	return authToken.email === null ? user : markEmailVerified(adapter, user, authToken.email);
 }
 
 export class MagicLinkError extends Error {

@@ -2,6 +2,7 @@ import { Toasty } from "@cloudflare/kumo";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { userEvent } from "vitest/browser";
 
 import { MediaLibrary } from "../../src/components/MediaLibrary";
 import type { LocalMediaItem, MediaFolder, MediaItem, MediaProviderItem } from "../../src/lib/api";
@@ -406,7 +407,6 @@ describe("MediaLibrary", () => {
 			);
 			await folderLink.click();
 			expect(onOpenFolder).toHaveBeenCalledWith(folder);
-			await expect.element(screen.getByRole("heading", { name: "Media Library" })).toHaveFocus();
 			const editFolder = screen.getByRole("button", { name: "Edit folder Product photos" });
 			await editFolder.click();
 			await expect
@@ -665,7 +665,106 @@ describe("MediaLibrary", () => {
 			expect(rows[2]?.element()).toHaveTextContent("photo.jpg");
 		});
 
-		it("renders the initial folder loader and error inside the list table", async () => {
+		it("keeps media on screen while a failed folder lookup retries", async () => {
+			const props = {
+				items: [makeMediaItem({ filename: "photo.jpg" })],
+				pagination: makePagination(),
+			};
+			const screen = await renderLibrary({ ...props, foldersError: new Error("offline") });
+			await expect.element(screen.getByText("photo.jpg")).toBeInTheDocument();
+
+			await screen.rerender(
+				<QueryWrapper>
+					<MediaLibrary {...props} foldersLoading foldersInitialLoading={false} />
+				</QueryWrapper>,
+			);
+
+			await expect.element(screen.getByText("Loading folders")).toBeInTheDocument();
+			expect(screen.getByText("photo.jpg").query()).not.toBeNull();
+		});
+
+		it("keeps the toolbar hidden while an empty library refetches", async () => {
+			const screen = await renderLibrary({
+				isLoading: true,
+				initialLoading: false,
+				pagination: makePagination({ totalCount: 0, isPending: true }),
+			});
+
+			await expect
+				.element(screen.getByRole("heading", { name: "Media Library" }))
+				.toBeInTheDocument();
+			expect(screen.getByPlaceholder("Search by filename...").query()).toBeNull();
+		});
+
+		it("marks the previous search's folders busy while the new search loads", async () => {
+			const screen = await renderLibrary({
+				folders: [makeFolder()],
+				foldersStale: true,
+				items: [makeMediaItem({ filename: "photo.jpg" })],
+				pagination: makePagination(),
+			});
+
+			await expect
+				.element(screen.getByRole("region", { name: "Folders" }))
+				.toHaveAttribute("aria-busy", "true");
+			await expect.element(screen.getByText("Loading folders")).toBeInTheDocument();
+
+			await screen.getByRole("tab", { name: "List view" }).click();
+			const row = (text: string) => screen.getByText(text).element().closest("tr");
+			await expect.element(screen.getByText("photo.jpg")).toBeInTheDocument();
+			expect(row("Product photos")).toHaveAttribute("inert");
+			expect(row("photo.jpg")).not.toHaveAttribute("inert");
+			expect(row("photo.jpg")!.closest("table")).not.toHaveAttribute("inert");
+		});
+
+		it("never shows the top-level folders while a search inside a folder starts", async () => {
+			// Inside a folder the parent's folder query is off until a search arrives, so `folders`
+			// still holds the cached top-level list.
+			function Harness() {
+				const [search, setSearch] = React.useState("");
+				return (
+					<MediaLibrary
+						items={[makeMediaItem({ filename: "photo.jpg" })]}
+						isLoading={false}
+						pagination={makePagination()}
+						folderId="folder-1"
+						currentFolder={makeFolder()}
+						folders={[
+							makeFolder({
+								id: search ? "reports" : "archive",
+								name: search ? "Reports" : "Archive",
+							}),
+						]}
+						onLocalSearchChange={setSearch}
+					/>
+				);
+			}
+			const screen = await render(
+				<QueryWrapper>
+					<Harness />
+				</QueryWrapper>,
+			);
+			await expect.element(screen.getByText("photo.jpg")).toBeInTheDocument();
+			const topLevel = screen.getByRole("link", { name: "Open folder Archive" });
+			expect(topLevel.query()).toBeNull();
+
+			let sawTopLevel = false;
+			const observer = new MutationObserver(() => {
+				sawTopLevel ||= topLevel.query() !== null;
+			});
+			observer.observe(document.body, { childList: true, subtree: true });
+			try {
+				await screen.getByRole("searchbox", { name: "Search media" }).fill("report");
+				await expect
+					.element(screen.getByRole("link", { name: "Open folder Reports" }))
+					.toBeInTheDocument();
+			} finally {
+				observer.disconnect();
+			}
+			expect(sawTopLevel).toBe(false);
+		});
+
+		it("waits for the first folder lookup before listing media, then shows its error inside the list table", async () => {
 			const onRetryFolders = vi.fn();
 			const screen = await renderLibrary({
 				foldersLoading: true,
@@ -675,10 +774,9 @@ describe("MediaLibrary", () => {
 			});
 
 			await screen.getByRole("tab", { name: "List view" }).click();
-			let rows = screen.getByRole("row").all();
-			expect(rows[1]?.element()).toHaveTextContent("Loading folders");
-			expect(rows[1]?.element().querySelector("td")).toHaveAttribute("colspan", "5");
-			expect(rows[2]?.element()).toHaveTextContent("photo.jpg");
+			expect(screen.getByRole("table").query()).toBeNull();
+			expect(screen.getByText("photo.jpg").query()).toBeNull();
+			await expect.element(screen.getByText("Loading folders")).toBeInTheDocument();
 
 			await screen.rerender(
 				<QueryWrapper>
@@ -690,7 +788,7 @@ describe("MediaLibrary", () => {
 					/>
 				</QueryWrapper>,
 			);
-			rows = screen.getByRole("row").all();
+			const rows = screen.getByRole("row").all();
 			expect(rows[1]?.element()).toHaveTextContent("Folders could not be loaded.");
 			expect(rows[1]?.element().querySelector("td")).toHaveAttribute("colspan", "5");
 			await screen.getByRole("button", { name: "Retry" }).click();
@@ -746,36 +844,43 @@ describe("MediaLibrary", () => {
 			await expect.element(screen.getByText("Loading folders")).toBeInTheDocument();
 		});
 
-		it("shows Back and breadcrumbs inside a folder and hides local creation actions", async () => {
-			const onBackToMain = vi.fn();
+		it("hides folder creation inside a folder and keeps upload available", async () => {
 			const screen = await renderLibrary({
 				folderId: "folder-1",
 				currentFolder: makeFolder(),
 				canManageFolders: true,
-				onBackToMain,
 			});
 
-			const back = screen.getByRole("link", { name: "Back" });
-			const modifiedClick = new MouseEvent("click", {
-				bubbles: true,
-				cancelable: true,
-				metaKey: true,
-			});
-			back.element().dispatchEvent(modifiedClick);
-			expect(modifiedClick.defaultPrevented).toBe(false);
-			expect(onBackToMain).not.toHaveBeenCalled();
-			back.element().click();
-			expect(onBackToMain).toHaveBeenCalledTimes(1);
-			await expect.element(screen.getByRole("heading", { name: "Media Library" })).toHaveFocus();
-			const currentFolder = screen.getByText("Product photos").first();
-			await expect.element(currentFolder).toBeInTheDocument();
-			expect(currentFolder.element()).toHaveAttribute("dir", "auto");
-			const rootCrumb = screen.getByRole("link", { name: "Media Library" }).first();
-			expect(getComputedStyle(rootCrumb.element()).fontSize).toBe(
-				getComputedStyle(currentFolder.element()).fontSize,
-			);
+			await expect.element(screen.getByRole("heading", { name: "Media Library" })).toBeVisible();
 			expect(screen.getByRole("button", { name: "Add new folder" }).query()).toBeNull();
-			expect(screen.getByRole("button", { name: UPLOAD_FILES_PATTERN }).query()).toBeNull();
+			await expect
+				.element(screen.getByRole("button", { name: UPLOAD_FILES_PATTERN }).first())
+				.toBeInTheDocument();
+		});
+
+		it("moves focus to the library heading whenever the open folder changes", async () => {
+			const folder = makeFolder();
+			const library = (folderId?: string) => (
+				<QueryWrapper>
+					<MediaLibrary
+						folders={[folder]}
+						folderId={folderId}
+						currentFolder={folderId ? folder : null}
+						onBackToMain={vi.fn()}
+					/>
+				</QueryWrapper>
+			);
+			const screen = await render(library());
+			const heading = screen.getByRole("heading", { name: "Media Library" });
+			await expect.element(heading).toBeVisible();
+			expect(heading.element()).not.toHaveFocus();
+
+			await screen.rerender(library(folder.id));
+			await expect.element(heading).toHaveFocus();
+
+			screen.getByRole("button", { name: "Back to Main library" }).element().focus();
+			await screen.rerender(library());
+			await expect.element(heading).toHaveFocus();
 		});
 
 		it("keeps browsing available without folder-management permission", async () => {
@@ -867,19 +972,52 @@ describe("MediaLibrary", () => {
 			expect(onOpenFolder).toHaveBeenCalledWith(expect.objectContaining({ id: "folder-result" }));
 		});
 
-		it("disables local page-drop upload while inside a folder", async () => {
-			const onUpload = vi.fn();
+		it("allows local page-drop upload while inside a folder and passes the folder id", async () => {
+			const onUpload = vi.fn().mockResolvedValue(undefined);
 			const screen = await renderLibrary({
 				folderId: "folder-1",
 				currentFolder: makeFolder(),
 				onUpload,
 			});
 
+			await expect
+				.element(screen.getByRole("button", { name: UPLOAD_FILES_PATTERN }).first())
+				.toBeInTheDocument();
+
 			dropFiles(window, [new File(["image"], "dropped.jpg", { type: "image/jpeg" })]);
 
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			expect(onUpload).not.toHaveBeenCalled();
-			expect(screen.getByText("Drop files to upload").query()).toBeNull();
+			await vi.waitFor(() => expect(onUpload).toHaveBeenCalledTimes(1));
+			expect(onUpload).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "dropped.jpg" }),
+				expect.objectContaining({ folderId: "folder-1" }),
+			);
+			await expect
+				.element(screen.getByRole("heading", { name: "Upload to Library" }))
+				.toBeInTheDocument();
+		});
+
+		it("offers upload alongside Back in an empty folder", async () => {
+			const onUpload = vi.fn().mockResolvedValue(undefined);
+			const screen = await renderLibrary({
+				folderId: "folder-1",
+				currentFolder: makeFolder(),
+				onUpload,
+			});
+			await expect
+				.element(screen.getByRole("heading", { name: "This folder is empty" }))
+				.toBeVisible();
+			const uploadButtons = screen.getByRole("button", { name: "Upload Files", exact: true });
+			await vi.waitFor(() => expect(uploadButtons.all()).toHaveLength(2));
+			await uploadButtons.nth(1).click();
+			setInputFiles(screen.getByLabelText("Browse files to upload").element() as HTMLInputElement, [
+				new File(["folder"], "folder.jpg", { type: "image/jpeg" }),
+			]);
+			await vi.waitFor(() =>
+				expect(onUpload).toHaveBeenCalledWith(
+					expect.objectContaining({ name: "folder.jpg" }),
+					expect.objectContaining({ folderId: "folder-1" }),
+				),
+			);
 		});
 
 		it("keeps media usable when folders fail and offers retry", async () => {
@@ -1022,6 +1160,38 @@ describe("MediaLibrary", () => {
 				.toBeInTheDocument();
 		});
 
+		it("keeps the folder destination captured when the parent changes while uploading", async () => {
+			const onUpload = vi.fn().mockResolvedValue(undefined);
+			const screen = await renderLibrary({
+				folderId: "folder-original",
+				currentFolder: makeFolder({ id: "folder-original", name: "Original" }),
+				onUpload,
+			});
+
+			screen.getByRole("button", { name: UPLOAD_FILES_PATTERN }).first().element().click();
+			await expect
+				.element(screen.getByRole("heading", { name: "Upload to Library" }))
+				.toBeInTheDocument();
+			await screen.rerender(
+				<QueryWrapper>
+					<MediaLibrary
+						folderId="folder-new"
+						currentFolder={makeFolder({ id: "folder-new", name: "New" })}
+						onUpload={onUpload}
+					/>
+				</QueryWrapper>,
+			);
+			setInputFiles(screen.getByLabelText("Browse files to upload").element() as HTMLInputElement, [
+				new File(["queued"], "queued.jpg", { type: "image/jpeg" }),
+			]);
+
+			await vi.waitFor(() => expect(onUpload).toHaveBeenCalledTimes(1));
+			expect(onUpload).toHaveBeenCalledWith(
+				expect.objectContaining({ name: "queued.jpg" }),
+				expect.objectContaining({ folderId: "folder-original", deduplicate: false }),
+			);
+		});
+
 		it("opens the upload dialog and caps parallel uploads at three", async () => {
 			const pending: Array<{ file: File; resolve: () => void }> = [];
 			const onUpload = vi.fn(
@@ -1067,6 +1237,38 @@ describe("MediaLibrary", () => {
 			window.dispatchEvent(new DragEvent("dragleave", { relatedTarget: null, bubbles: true }));
 
 			await vi.waitFor(() => expect(screen.getByText("Drop files to upload").query()).toBeNull());
+		});
+
+		it("cancels external-provider file drops without invoking upload callbacks", async () => {
+			const api = await import("../../src/lib/api");
+			vi.mocked(api.fetchMediaProviders).mockResolvedValueOnce([
+				{
+					id: "external",
+					name: "External files",
+					capabilities: { browse: true, search: false, upload: false, delete: false },
+				},
+			]);
+			const onUpload = vi.fn();
+			const screen = await renderLibrary({ onUpload });
+			await screen.getByRole("tab", { name: "External files" }).click();
+			const transfer = new DataTransfer();
+			transfer.items.add(new File(["blocked"], "blocked.jpg", { type: "image/jpeg" }));
+			const dragOver = new DragEvent("dragover", {
+				bubbles: true,
+				cancelable: true,
+				dataTransfer: transfer,
+			});
+			const drop = new DragEvent("drop", {
+				bubbles: true,
+				cancelable: true,
+				dataTransfer: transfer,
+			});
+			window.dispatchEvent(dragOver);
+			window.dispatchEvent(drop);
+			expect(dragOver.defaultPrevented).toBe(true);
+			expect(drop.defaultPrevented).toBe(true);
+			expect(onUpload).not.toHaveBeenCalled();
+			expect(api.uploadToProvider).not.toHaveBeenCalled();
 		});
 
 		it("opens the same direct-upload dialog for files dropped on the page", async () => {
@@ -1300,8 +1502,37 @@ describe("MediaLibrary", () => {
 			await screen.getByRole("tab", { name: "List view" }).click();
 
 			await expect.element(screen.getByText("document.pdf")).toBeInTheDocument();
-			await expect.element(screen.getByText("application/pdf")).toBeInTheDocument();
-			await expect.element(screen.getByText("1 MB")).toBeInTheDocument();
+			await expect
+				.element(screen.getByRole("cell", { name: "application/pdf", exact: true }))
+				.toBeInTheDocument();
+			await expect
+				.element(screen.getByRole("cell", { name: "1 MB", exact: true }))
+				.toBeInTheDocument();
+		});
+
+		it("opens a file's details from the filename button with the keyboard", async () => {
+			const screen = await renderLibrary({
+				items: [makeMediaItem({ id: "1", filename: "photo.jpg" })],
+			});
+			await screen.getByRole("tab", { name: "List view" }).click();
+			const filename = screen.getByRole("button", { name: "photo.jpg", exact: true });
+
+			await userEvent.tab();
+			await expect.element(filename).toHaveFocus();
+			await userEvent.keyboard("{Enter}");
+
+			await expect.element(screen.getByRole("heading", { name: "Media details" })).toBeVisible();
+		});
+
+		it("opens a file's details from a click elsewhere on its row", async () => {
+			const screen = await renderLibrary({
+				items: [makeMediaItem({ id: "1", filename: "photo.jpg", mimeType: "image/jpeg" })],
+			});
+			await screen.getByRole("tab", { name: "List view" }).click();
+
+			await screen.getByRole("cell", { name: "image/jpeg", exact: true }).click();
+
+			await expect.element(screen.getByRole("heading", { name: "Media details" })).toBeVisible();
 		});
 	});
 
@@ -1398,23 +1629,19 @@ describe("MediaLibrary", () => {
 				const [page, setPage] = React.useState(1);
 				const [isPending, setIsPending] = React.useState(false);
 				return (
-					<>
-						<MediaLibrary
-							items={[makeMediaItem({ id: String(page), filename: `page-${page}.jpg` })]}
-							pagination={makePagination({
-								page,
-								totalCount: 90,
-								isPending,
-								onPageChange(nextPage) {
-									setPage(nextPage);
-									setIsPending(true);
-								},
-							})}
-						/>
-						<button type="button" onClick={() => setIsPending(false)}>
-							Finish page request
-						</button>
-					</>
+					<MediaLibrary
+						items={[makeMediaItem({ id: String(page), filename: `page-${page}.jpg` })]}
+						pagination={makePagination({
+							page,
+							totalCount: 90,
+							isPending,
+							onPageChange(nextPage) {
+								setPage(nextPage);
+								setIsPending(true);
+								setTimeout(setIsPending, 50, false);
+							},
+						})}
+					/>
 				);
 			}
 
@@ -1426,7 +1653,6 @@ describe("MediaLibrary", () => {
 
 			const nextPage = screen.getByRole("button", { name: "Next page" });
 			await nextPage.click();
-			await screen.getByRole("button", { name: "Finish page request" }).click();
 
 			await vi.waitFor(() => {
 				expect(document.activeElement).toBe(nextPage.element());
@@ -1610,7 +1836,9 @@ describe("MediaLibrary", () => {
 			const screen = await renderStreamTab();
 			await screen.getByRole("tab", { name: "List view" }).click();
 
-			await expect.element(screen.getByText("71.9 MB")).toBeInTheDocument();
+			await expect
+				.element(screen.getByRole("cell", { name: "71.9 MB", exact: true }))
+				.toBeInTheDocument();
 		});
 	});
 });

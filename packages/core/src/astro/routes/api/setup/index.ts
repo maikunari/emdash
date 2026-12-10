@@ -5,18 +5,21 @@
  */
 
 import type { APIRoute } from "astro";
+// @ts-ignore - virtual module
+import { devServer } from "virtual:emdash/build";
 
 export const prerender = false;
 
 import { apiError, apiSuccess, handleError } from "#api/error.js";
 import { isParseError, parseBody } from "#api/parse.js";
-import { getConfiguredOrigin } from "#api/public-url.js";
 import { setupBody } from "#api/schemas.js";
+import { getConfiguredOrigin } from "#api/site-origin.js";
 import { getAuthMode } from "#auth/mode.js";
 import { OptionsRepository } from "#db/repositories/options.js";
 import { applySeedWithinBudget, type SeedApplyBudget } from "#seed/apply.js";
-import { loadSeed } from "#seed/load.js";
+import { loadSeed, loadSeedMediaBasePath, loadSeedMediaFiles } from "#seed/load.js";
 import { validateSeed } from "#seed/validate.js";
+import { invalidateSiteSettingsCache, setSiteSettings } from "#settings/index.js";
 
 /**
  * What one setup request may spend on the seed before the rest continues in
@@ -52,6 +55,7 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 		}
 
 		const configuredSiteUrl = getConfiguredOrigin(emdash.config);
+		// oxlint-disable emdash/no-request-origin -- records the setup origin when none is configured, under the rules below
 		const loopbackHost =
 			url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
 		// On Cloudflare's network a Worker only receives requests for hostnames bound
@@ -62,11 +66,12 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 			typeof navigator.userAgent === "string" &&
 			navigator.userAgent.includes("Cloudflare-Workers");
 		let requestOrigin: string | undefined;
-		if (import.meta.env.DEV) {
+		if (import.meta.env.DEV && devServer) {
 			if (loopbackHost) requestOrigin = url.origin;
 		} else if (onCloudflareWorkers) {
 			requestOrigin = `https://${url.hostname}`;
 		}
+		// oxlint-enable emdash/no-request-origin
 		const siteUrl = configuredSiteUrl ?? requestOrigin;
 		if (!siteUrl) {
 			return apiError(
@@ -82,6 +87,8 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 
 		// Load seed file (user seed or built-in default)
 		const seed = await loadSeed();
+		const mediaBasePath = await loadSeedMediaBasePath();
+		const mediaFiles = await loadSeedMediaFiles();
 
 		// Override seed settings with form values
 		seed.settings = {
@@ -104,6 +111,8 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 				{
 					includeContent: body.includeContent,
 					onConflict: "skip",
+					mediaBasePath,
+					mediaFiles,
 					storage: emdash.storage ?? undefined,
 				},
 				SEED_BUDGET_PER_REQUEST,
@@ -112,6 +121,12 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 			return handleError(error, "Failed to apply seed", "SEED_ERROR");
 		}
 		const { result, complete: seedComplete, progress: seedProgress } = seeded;
+
+		if (seedComplete) {
+			// The seed only fills settings that are still unset, and the runtime
+			// has usually auto-seeded the template's title and tagline already.
+			await setSiteSettings({ title: body.title, tagline: body.tagline }, emdash.db);
+		}
 
 		// Store setup state
 		// In external auth mode, mark setup complete immediately (first user to login becomes admin)
@@ -128,6 +143,7 @@ export const POST: APIRoute = async ({ request, url, locals }) => {
 			// on a later call during the wizard window must not be able to
 			// replace the first value.
 			await options.setIfAbsent("emdash:site_url", siteUrl);
+			if (await options.setIfAbsent("site:staging", true)) invalidateSiteSettingsCache();
 
 			if (seedComplete) {
 				if (useExternalAuth) {

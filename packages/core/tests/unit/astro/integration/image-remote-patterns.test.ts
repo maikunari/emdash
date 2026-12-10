@@ -1,11 +1,13 @@
 import type { AstroIntegration } from "astro";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { _resetEnvCache } from "../../../../src/api/public-url.js";
 import {
 	buildImageRemotePatterns,
 	emdash,
 	type EmDashConfig,
 	imageEndpointRoutePattern,
+	type ImageRemotePattern,
 	resolveImageEndpoint,
 } from "../../../../src/astro/integration/index.js";
 import { RESOLVED_VIRTUAL_CONFIG_ID } from "../../../../src/astro/integration/virtual-modules.js";
@@ -16,50 +18,45 @@ const MEDIA_PATH = "/_emdash/api/media/file/**";
 
 describe("buildImageRemotePatterns", () => {
 	it("authorizes the storage public URL host", () => {
-		expect(buildImageRemotePatterns(s3("https://cdn.example.com"), undefined, "build")).toEqual([
+		expect(buildImageRemotePatterns(s3("https://cdn.example.com"), "build")).toEqual([
 			{ protocol: "https", hostname: "cdn.example.com" },
 		]);
 	});
 
 	it("scopes the pattern to the public URL path prefix when present", () => {
-		expect(
-			buildImageRemotePatterns(s3("https://cdn.example.com/assets"), undefined, "build"),
-		).toEqual([{ protocol: "https", hostname: "cdn.example.com", pathname: "/assets/**" }]);
+		expect(buildImageRemotePatterns(s3("https://cdn.example.com/assets"), "build")).toEqual([
+			{ protocol: "https", hostname: "cdn.example.com", pathname: "/assets/**" },
+		]);
 	});
 
 	it("normalizes a trailing slash on the path prefix", () => {
-		expect(
-			buildImageRemotePatterns(s3("https://cdn.example.com/assets/"), undefined, "build"),
-		).toEqual([{ protocol: "https", hostname: "cdn.example.com", pathname: "/assets/**" }]);
+		expect(buildImageRemotePatterns(s3("https://cdn.example.com/assets/"), "build")).toEqual([
+			{ protocol: "https", hostname: "cdn.example.com", pathname: "/assets/**" },
+		]);
 	});
 
 	it("ignores a non-http(s) public URL", () => {
-		expect(buildImageRemotePatterns(s3("ftp://files.example.com"), undefined, "build")).toEqual([]);
+		expect(buildImageRemotePatterns(s3("ftp://files.example.com"), "build")).toEqual([]);
 	});
 
 	it("ignores an unparseable public URL", () => {
-		expect(buildImageRemotePatterns(s3("not a url"), undefined, "build")).toEqual([]);
+		expect(buildImageRemotePatterns(s3("not a url"), "build")).toEqual([]);
 	});
 
-	it("authorizes the site origin scoped to the media route when siteUrl is set", () => {
-		expect(buildImageRemotePatterns(localStorage, "https://example.com", "build")).toEqual([
-			{ hostname: "example.com", pathname: MEDIA_PATH },
-		]);
+	it("adds a host-agnostic media pattern in dev", () => {
+		expect(buildImageRemotePatterns(localStorage, "dev")).toEqual([{ pathname: MEDIA_PATH }]);
 	});
 
-	it("adds a host-agnostic media pattern only in dev", () => {
-		expect(buildImageRemotePatterns(localStorage, undefined, "dev")).toEqual([
+	it("adds a host-agnostic media pattern to a build only when EmDash serves media transforms", () => {
+		expect(buildImageRemotePatterns(localStorage, "build", true)).toEqual([
 			{ pathname: MEDIA_PATH },
 		]);
-		expect(buildImageRemotePatterns(localStorage, undefined, "build")).toEqual([]);
+		expect(buildImageRemotePatterns(localStorage, "build")).toEqual([]);
 	});
 
-	it("combines CDN, site-origin, and dev patterns", () => {
-		expect(
-			buildImageRemotePatterns(s3("https://cdn.example.com"), "https://example.com", "dev"),
-		).toEqual([
+	it("combines CDN and dev patterns", () => {
+		expect(buildImageRemotePatterns(s3("https://cdn.example.com"), "dev")).toEqual([
 			{ protocol: "https", hostname: "cdn.example.com" },
-			{ hostname: "example.com", pathname: MEDIA_PATH },
 			{ pathname: MEDIA_PATH },
 		]);
 	});
@@ -130,6 +127,36 @@ describe("imageEndpointRoutePattern", () => {
 	});
 });
 
+/** Runs `astro:config:setup` and returns the image config Astro would receive. */
+async function imageConfigFor(
+	config: EmDashConfig,
+	image: { endpoint?: { entrypoint?: string; route?: string } } = {},
+) {
+	const setup = emdash(config).hooks["astro:config:setup"] as NonNullable<
+		AstroIntegration["hooks"]["astro:config:setup"]
+	>;
+	const updateConfig = vi.fn();
+	const root = new URL("file:///tmp/emdash-image-endpoint-route/");
+	await setup({
+		command: "build",
+		config: {
+			root,
+			srcDir: new URL("src/", root),
+			security: {},
+			trailingSlash: "ignore",
+			integrations: [{ name: "@astrojs/react", hooks: {} }],
+			image,
+		},
+		logger: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+		injectRoute: vi.fn(),
+		addMiddleware: vi.fn(),
+		updateConfig,
+	} as never);
+	return (updateConfig.mock.calls[0]?.[0]?.image ?? {}) as {
+		remotePatterns?: ImageRemotePattern[];
+	};
+}
+
 /** Runs `astro:config:setup` and returns the config module the runtime would import. */
 async function runtimeConfigFor(
 	config: EmDashConfig,
@@ -162,14 +189,72 @@ async function runtimeConfigFor(
 	const source = String(virtualModules.load(RESOLVED_VIRTUAL_CONFIG_ID));
 	return JSON.parse(source.replace(/^export default /, "").replace(/;$/, "")) as {
 		imageEndpointRoute?: string;
+		imageRoute?: string;
 	};
 }
+
+describe("image remotePatterns from env", () => {
+	const origEmdashSiteUrl = process.env.EMDASH_SITE_URL;
+	const origSiteUrl = process.env.SITE_URL;
+
+	beforeEach(() => {
+		delete process.env.EMDASH_SITE_URL;
+		delete process.env.SITE_URL;
+		_resetEnvCache();
+	});
+
+	afterEach(() => {
+		if (origEmdashSiteUrl === undefined) delete process.env.EMDASH_SITE_URL;
+		else process.env.EMDASH_SITE_URL = origEmdashSiteUrl;
+		if (origSiteUrl === undefined) delete process.env.SITE_URL;
+		else process.env.SITE_URL = origSiteUrl;
+		_resetEnvCache();
+	});
+
+	it("allowlists the media route only through the endpoint EmDash installs", async () => {
+		process.env.EMDASH_SITE_URL = "https://env.example.com";
+		expect((await imageConfigFor({})).remotePatterns).toEqual([{ pathname: MEDIA_PATH }]);
+		expect((await imageConfigFor({ images: false })).remotePatterns).toBeUndefined();
+	});
+
+	it("allowlists nothing for a configured site URL when EmDash does not install its endpoint", async () => {
+		expect(
+			(await imageConfigFor({ images: false, siteUrl: "https://example.com" })).remotePatterns,
+		).toBeUndefined();
+	});
+});
+
+describe("image remotePatterns without a site URL", () => {
+	it("allowlists the media route on any host when EmDash installs its image endpoint", async () => {
+		expect((await imageConfigFor({})).remotePatterns).toEqual([{ pathname: MEDIA_PATH }]);
+	});
+
+	it("allowlists nothing when EmDash does not install its image endpoint", async () => {
+		expect((await imageConfigFor({ images: false })).remotePatterns).toBeUndefined();
+		expect(
+			(await imageConfigFor({}, { endpoint: { entrypoint: "./src/my-endpoint.ts" } }))
+				.remotePatterns,
+		).toBeUndefined();
+	});
+});
 
 describe("image endpoint route in the runtime config", () => {
 	it("records the route of the endpoint EmDash installs", async () => {
 		expect((await runtimeConfigFor({})).imageEndpointRoute).toBe("/_image");
 		expect(
 			(await runtimeConfigFor({}, { endpoint: { route: "/media-transform/" } })).imageEndpointRoute,
+		).toBe("/media-transform");
+	});
+
+	it("records the image route whichever endpoint serves it", async () => {
+		expect((await runtimeConfigFor({ images: false })).imageRoute).toBe("/_image");
+		expect(
+			(
+				await runtimeConfigFor(
+					{},
+					{ endpoint: { entrypoint: "./src/my-endpoint.ts", route: "/media-transform/" } },
+				)
+			).imageRoute,
 		).toBe("/media-transform");
 	});
 
